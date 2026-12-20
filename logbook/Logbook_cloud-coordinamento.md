@@ -3,6 +3,18 @@
 Sessione cloud (claude.ai/code) di coordinamento. Etichetta `sessione:cloud-coordinamento`.
 Regole in `CLAUDE.md`. Voce più recente in alto.
 
+## 2026-12-20 10:00: piano "MTAT come applicazione containerizzata" (#57–#61)
+- **Obiettivo**: tradurre in issue operative la richiesta di Daniele di trasformare MTAT in
+  un'applicazione containerizzata, più un webclient di raccolta presso i clienti.
+- **Fatto**: aperto l'epic #57 (sub-issue di #14) con quattro sub-issue:
+  #58 (A, indurire il container: auth, HTTPS, persistenza), #59 (B, ibrida API Python + Postgres +
+  frontend con PowerShell come worker, strada consigliata), #60 (C, spike di riscrittura in Python),
+  #61 (D, webclient che interroga i vCenter dei clienti o carica RVTools e trasferisce al server,
+  con anonimizzazione e token di upload; le credenziali vCenter restano sul client).
+- **Verifiche**: ricerca duplicati sulle issue esistenti (nessuno; collegate #6 #12 #16 #17 #26);
+  collegamenti sub-issue verificati via API.
+- **Aperto**: Daniele conferma l'ordine proposto (A → D minimo → B → decisione su C).
+
 ## 2026-10-15 01:20: README EN/IT (#54) e merge della PR #55
 - **Fatto**:
   - riscritto `README.md` in inglese e aggiunto `README_IT.md` (gemello digitale per test e demo,
