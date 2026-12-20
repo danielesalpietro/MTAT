@@ -1,0 +1,39 @@
+# Data Transfer end to end on the DIGITAL TWIN (#61): the twin MTAT is the collection client and a
+# second MTAT (mtat-server) receives its packages -- for demos and for tests/transfer-e2e.js.
+#   MTAT_TWIN=mixed-90 docker compose -p mtat-twin -f docker-compose.yml -f docker-compose.twin.yml -f docker-compose.transfer-twin.yml up -d --build
+#   docker compose -p mtat-twin -f docker-compose.yml -f docker-compose.twin.yml -f docker-compose.transfer-twin.yml \
+#     exec mtat-server pwsh -NoProfile -File /opt/mtat/new-upload-token.ps1 -Customer twin-customer
+#   client UI http://localhost:8601 (vCenter "vc-twin-90"), server UI http://localhost:8602
+services:
+  mtat:
+    environment:
+      MTAT_CLIENT: "1"
+      MTAT_UPLOAD_URL: http://mtat-server:8610
+      # Plain http is acceptable here only because both containers share the compose network.
+      MTAT_UPLOAD_ALLOW_HTTP: "1"
+  mtat-server:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        SKIP_POWERCLI: "1"
+    image: mtat:3.1-twin-server
+    container_name: mtat-twin-server
+    environment:
+      MTAT_HEADLESS: "1"
+      MTAT_PORT: "8600"
+      MTAT_BIND_HOST: "+"
+      MTAT_RECEIVER_PORT: "8610"
+      TZ: ${TZ:-Europe/Rome}
+      # The engine refuses to start without a PowerCLI module: the twin one stands in.
+      MTAT_TWIN_SCENARIO: /opt/mtat-twin/scenarios/${MTAT_TWIN:-mixed-90}.json
+      PSModulePath: /opt/mtat-twin/modules
+    ports:
+      - "127.0.0.1:${MTAT_TWIN_SERVER_PORT:-8602}:8600"
+      - "127.0.0.1:${MTAT_TWIN_RECEIVER_PORT:-8610}:8610"
+    volumes:
+      - ./twin:/opt/mtat-twin:ro
+      - mtat-server-data:/var/lib/mtat
+
+volumes:
+  mtat-server-data:

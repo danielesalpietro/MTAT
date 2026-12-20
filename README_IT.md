@@ -25,7 +25,8 @@ cluster esistente (**Brownfield**) sia su uno nuovo (**Greenfield**).
 | `MTAT_v3_1.exe` | eseguibile Windows della v3.1 originale (non rigenerato da questo fork) |
 | `docker/`, `docker-compose.yml` | deploy in container headless ([`docker/README.md`](docker/README.md)) |
 | `twin/`, `docker-compose.twin.yml` | **gemello digitale** di vCenter/ESXi ([`twin/README.md`](twin/README.md)) |
-| `tests/` | unit test del sizing e test end-to-end sul gemello |
+| `docker-compose.client.yml`, `docker-compose.receiver.yml`, `docker-compose.transfer-twin.yml` | **trasferimento dati** dai clienti a un server MTAT, e relativa demo sul gemello |
+| `tests/` | unit test (sizing, trasferimento dati) e test end-to-end sul gemello |
 | `docs/` | requisiti del Memory Tiering, come MTAT li applica, fattibilità, roadmap |
 
 ## 🧭 Cosa fa la UI
@@ -53,6 +54,8 @@ cluster esistente (**Brownfield**) sia su uno nuovo (**Greenfield**).
 4. **Brownfield Readiness Checklist**: una riga per ogni prerequisito, con esito Passed, Failed,
    Warning o Skipped. Alcune regole sono automatiche e partono dall'analisi; le altre si
    confermano a mano: HA/DRS, vSAN, hardware NVMe, esclusioni delle VM.
+5. **Data Transfer** (opzionale, vedi sotto): invia i dati raccolti presso un cliente a un server
+   MTAT, oppure consulta i pacchetti ricevuti da un server.
 
 Le regole, le fonti e gli ID sono in
 [`docs/vsphere-memory-tiering-requisiti.md`](docs/vsphere-memory-tiering-requisiti.md) e
@@ -99,6 +102,42 @@ Il gemello è un progetto compose separato sulla porta 8601, quindi può girare 
 container MTAT reale. Nel log del motore compare `[TWIN] *** MTAT DIGITAL TWIN active`, così i
 suoi dati non si confondono con quelli di un vCenter reale. Per aggiungere scenari:
 [`twin/README.md`](twin/README.md).
+
+## 📤 Trasferimento dati: client di raccolta e server MTAT
+
+Di norma un server MTAT non raggiunge i vCenter dei clienti. Per questo MTAT stesso gira presso
+il cliente come **client di raccolta** e invia al **server** quello che ha raccolto:
+
+- **Client** (`MTAT_CLIENT=1`, desktop o container): la tab **5. Data Transfer** impacchetta le
+  analisi live e gli import della sessione. Lì si può aggiungere anche un **export RVTools**, senza
+  nessun accesso a vCenter: si inviano solo i valori ricavati, mai i file originali.
+  - **Nomi pseudonimizzati** (attivo di default): i nomi di vCenter, cluster, host e VM diventano
+    pseudonimi prima che il pacchetto esca dal motore. La mappa dei nomi si può salvare in locale e
+    non viene mai inviata. Con una chiave, gli pseudonimi restano gli stessi tra una raccolta e
+    l'altra.
+  - **Send to Server** con un token di upload, oppure **Save Package File** per portarlo offline.
+  - Le credenziali vCenter non entrano mai nel pacchetto.
+- **Server** (`MTAT_RECEIVER_PORT`): una seconda porta accetta solo gli upload (`/api/upload`),
+  con un token per cliente che può scadere ed essere revocato. La porta della UI resta privata. La
+  tab elenca i pacchetti ricevuti e li apre nelle tab Baseline e Sizing.
+
+```bash
+# server
+docker compose -f docker-compose.yml -f docker-compose.receiver.yml up -d --build
+docker compose exec mtat pwsh -NoProfile -File /opt/mtat/new-upload-token.ps1 -Customer cliente-01 -Days 30
+# client presso il cliente
+MTAT_UPLOAD_URL=https://mtat.example.com:8610 docker compose -f docker-compose.yml -f docker-compose.client.yml up -d --build
+```
+
+L'http in chiaro è rifiutato, tranne verso localhost: il ricevitore va pubblicato dietro un reverse
+proxy TLS. Dettagli in [`docker/README.md`](docker/README.md). Prova sul gemello, con il client
+sulla porta 8601 e il server sulla 8602:
+
+```bash
+MTAT_TWIN=mixed-90 docker compose -p mtat-twin -f docker-compose.yml -f docker-compose.twin.yml -f docker-compose.transfer-twin.yml up -d --build
+docker compose -p mtat-twin -f docker-compose.yml -f docker-compose.twin.yml -f docker-compose.transfer-twin.yml \
+  exec mtat-server pwsh -NoProfile -File /opt/mtat/new-upload-token.ps1 -Customer demo
+```
 
 ## ✅ Requisiti (modalità live)
 
@@ -152,13 +191,14 @@ Vedi [Docker (beta)](#-docker-beta) sopra.
 
 ```bash
 node tests/sizing.test.js                                                  # unit test degli helper di sizing e delle regole
+node tests/transfer.test.js                                                # unit test del pacchetto di trasferimento (pseudonimi)
 node tests/twin-e2e.js twin/scenarios/mixed-90.json http://127.0.0.1:8601  # test end-to-end su un gemello avviato
 ```
 
 La CI (`.github/workflows/docker-image.yml`):
 - costruisce l'immagine reale ed esegue uno smoke test;
 - esegue gli unit test;
-- esegue end-to-end tutti gli scenari del gemello.
+- esegue end-to-end tutti gli scenari del gemello e il trasferimento dati da un client gemello a un server.
 
 Le regole del progetto sono in [`CLAUDE.md`](CLAUDE.md): issue, sessioni, logbook, convenzioni di
 commit, fine riga CRLF dello script.

@@ -13,6 +13,7 @@ sessione Claude (cloud o locale) che lavora sul repository.
 | `MTAT_v3_1.exe` | build ps2exe upstream (non rigenerata da noi, vedi #3) |
 | `docker/`, `docker-compose.yml` | deploy container headless (`docker/README.md`) |
 | `twin/`, `docker-compose.twin.yml` | gemello digitale di vCenter/ESXi per test end-to-end senza lab (`twin/README.md`, #47) |
+| `docker-compose.client.yml`, `docker-compose.receiver.yml`, `docker-compose.transfer-twin.yml` | trasferimento dati dai clienti al server MTAT (client di raccolta, ricevitore, demo sul gemello; `docker/README.md`, #61) |
 | `.github/workflows/` | CI (build immagine reale + smoke test) |
 | `docs/ROADMAP.md` | fasi di evoluzione della piattaforma |
 | `docs/vsphere-memory-tiering-requisiti.md` | requisiti del Memory Tiering (vSphere 9.1), con ID `SW-`/`NV-`/`CP-`… |

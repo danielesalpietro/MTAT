@@ -1,0 +1,13 @@
+# MTAT as a SERVER that receives data packages from collection clients at customer sites (#61).
+#   docker compose -f docker-compose.yml -f docker-compose.receiver.yml up -d --build
+#   docker compose exec mtat pwsh -NoProfile -File /opt/mtat/new-upload-token.ps1 -Customer customer-01 -Days 30
+# Only /api/upload and /api/ping are served on the receiver port; the UI port stays on loopback.
+# Publish the receiver beyond loopback (MTAT_RECEIVER_PUBLISH_ADDR=0.0.0.0) only behind a reverse
+# proxy that terminates TLS: clients refuse plain http to anything but localhost.
+services:
+  mtat:
+    environment:
+      MTAT_RECEIVER_PORT: "8610"
+      MTAT_UPLOAD_MAX_MB: ${MTAT_UPLOAD_MAX_MB:-20}
+    ports:
+      - "${MTAT_RECEIVER_PUBLISH_ADDR:-127.0.0.1}:${MTAT_RECEIVER_HOST_PORT:-8610}:8610"

@@ -3,6 +3,35 @@
 Sessione cloud (claude.ai/code) di coordinamento. Etichetta `sessione:cloud-coordinamento`.
 Regole in `CLAUDE.md`. Voce più recente in alto.
 
+## 2026-12-20 21:30: webclient di raccolta e server ricevitore (#61)
+- **Obiettivo**: prima versione di #61, su richiesta di Daniele prima di #58: raccogliere presso
+  il cliente (vCenter o RVTools) e trasferire al server MTAT.
+- **Fatto**:
+  - scelta di progetto: il "webclient" è MTAT stesso in modalità client (`MTAT_CLIENT=1`, desktop o
+    container). Un browser da solo non può interrogare vCenter (CORS, certificati);
+  - tab **5. Data Transfer**: pacchetto `mtat-package/1` dai dati della sessione, pseudonimi
+    SHA-256 con chiave opzionale (stabili nel tempo) o casuale, mappa dei nomi solo in locale,
+    RVTools senza vCenter (si inviano solo i valori ricavati), invio via motore locale o file offline;
+  - server: `MTAT_RECEIVER_PORT` (seconda porta che serve solo upload e ping), token per cliente
+    (solo hash, scadenza, revoca rileggendo il file), inbox su volume, caricamento nelle tab Baseline/Sizing;
+    `docker/new-upload-token.ps1`;
+  - compose `client`, `receiver`, `transfer-twin`; test `tests/transfer.test.js`,
+    `tests/transfer-e2e.js` e step CI; README EN/IT, `docker/README.md`, `CLAUDE.md`;
+  - aperta #62 (bug già presente: i cluster dell'import History non si possono simulare).
+- **Verifiche**:
+  - unit test sizing e transfer OK;
+  - `transfer-e2e` sul gemello OK (invio, rifiuti per token errato, assente, scaduto, JSON e
+    schema, Origin, route per porta, import offline), eseguito anche come script dello step CI;
+  - twin-e2e dei 3 scenari OK senza le nuove variabili (route nuove → 404, tab nascosta);
+  - guard sulla porta UI: Host estraneo e Origin cross-site → 403;
+  - Playwright client → server: pacchetto senza nomi reali, Load apre Baseline e Sizing, nessun
+    errore JS; log senza CRITICAL e senza token.
+  - NON eseguiti: build con PowerCLI reale (lo fa la CI), Windows PowerShell 5.1 / exe, upload
+    via reverse proxy TLS, vCenter reale.
+- **Aperto**:
+  - verifica sul campo con la sessione locale (desktop `MTAT_CLIENT=1` → server);
+  - decidere se pubblicare il ricevitore e con quale proxy TLS.
+
 ## 2026-12-20 10:00: piano "MTAT come applicazione containerizzata" (#57–#61)
 - **Obiettivo**: tradurre in issue operative la richiesta di Daniele di trasformare MTAT in
   un'applicazione containerizzata, più un webclient di raccolta presso i clienti.

@@ -56,6 +56,51 @@ Protezioni nel motore (sempre attive, anche in modalità desktop):
 
 Come nella versione desktop, i certificati self-signed di vCenter vengono accettati (`-InvalidCertificateAction Ignore`).
 
+## Trasferimento dati: client di raccolta e server (#61)
+
+Due modalità opzionali, spente di default (senza variabili il comportamento resta quello originale).
+
+**Server ricevitore** (`docker-compose.receiver.yml`):
+
+| Variabile | Default | Note |
+|---|---|---|
+| `MTAT_RECEIVER_PORT` | vuota | seconda porta che serve **solo** `POST /api/upload` e `GET /api/ping`; tutto il resto → 404 |
+| `MTAT_UPLOAD_TOKENS_FILE` | `$MTAT_DATA_DIR/upload-tokens.txt` | una riga per token: `<alias-cliente> <sha256-del-token> [AAAA-MM-GG]` |
+| `MTAT_UPLOAD_MAX_MB` | `20` | dimensione massima di un pacchetto (413 oltre) |
+| `MTAT_RECEIVER_PUBLISH_ADDR` | `127.0.0.1` | indirizzo dell'host su cui pubblicare la porta 8610 |
+
+- **Token**: `docker compose exec mtat pwsh -NoProfile -File /opt/mtat/new-upload-token.ps1 -Customer cliente-01 -Days 30`
+  stampa il token **una sola volta**; nel file resta solo l'hash. **Revoca**: cancellare la riga.
+  Il file viene riletto a ogni upload, quindi non serve riavviare. Token mancante o sconosciuto → 401,
+  scaduto → 403. Usare alias, mai il nome reale del cliente.
+- Il cliente a cui va il pacchetto è quello del token, non un campo del pacchetto: un token non può
+  scrivere nell'inbox di un altro cliente.
+- I pacchetti finiscono in `$MTAT_DATA_DIR/inbox/<alias>/` (JSON più un file `.meta.json`). La tab
+  **5. Data Transfer** della UI li elenca e li apre; lì si può anche caricare un pacchetto portato offline.
+- Sulla porta del ricevitore non vale l'allowlist degli `Host`, perché ogni richiesta richiede un
+  token. Le richieste con header `Origin`, cioè da browser, vengono rifiutate (403).
+- **TLS**: il motore parla solo http. Per l'esposizione verso i clienti serve un reverse proxy che
+  termini TLS davanti alla 8610, con `MTAT_RECEIVER_PUBLISH_ADDR=0.0.0.0` o con il proxy sulla stessa
+  rete compose. La porta della UI (8600) resta su loopback.
+
+**Client di raccolta** (`docker-compose.client.yml`, oppure `MTAT_CLIENT=1` sul desktop):
+
+| Variabile | Default | Note |
+|---|---|---|
+| `MTAT_CLIENT` | vuota | `1` mostra la tab **5. Data Transfer** e abilita `POST /api/package/send` |
+| `MTAT_UPLOAD_URL` | vuota | URL del server proposto nella tab (es. `https://mtat.example.com:8610`) |
+| `MTAT_UPLOAD_ALLOW_HTTP` | vuota | `1` ammette `http://` verso host diversi da localhost (solo test, es. il gemello) |
+
+- Il pacchetto si costruisce nel browser a partire dai dati della sessione: analisi live, import
+  MTAT o History, export RVTools aggiunti nella tab. Con la pseudonimizzazione attiva i nomi
+  vengono sostituiti prima dell'invio, e la mappa dei nomi si salva solo in locale.
+- L'invio passa dal motore locale, server-to-server, senza seguire redirect. Il token non viene
+  salvato né scritto nei log.
+- Le credenziali vCenter non entrano mai nel pacchetto.
+
+Prova completa sul gemello: `docker-compose.transfer-twin.yml` (comandi nel README principale),
+test automatico `tests/transfer-e2e.js` (CI `twin-e2e`).
+
 ## Rete
 
 Il container deve raggiungere vCenter sulla 443/TCP. `Get-EsxCli` (stato tiering per host) passa
