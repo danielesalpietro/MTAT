@@ -31,6 +31,7 @@ Ogni sessione ha un nome stabile, un'etichetta GitHub `sessione:<nome>` e un log
 | **MTAT Supervisor** (coordinamento) | `sessione:cloud-coordinamento` | cloud (claude.ai/code) | codice, CI, issue, roadmap, coordinamento delle altre sessioni |
 | **MTAT Locale - Developer** (validazione locale) | `sessione:locale-windows` | PC Windows di Daniele (remote-control) | prove con accesso a vCenter/ESXi, Docker Desktop, verifiche sul campo, `assets.local.md` |
 | **Requisiti Memory Tiering vSphere** | `sessione:requisiti-mt` | cloud (claude.ai/code), branch proprio (es. `claude/brownfield-checklist-tab`) | analisi dei requisiti del Memory Tiering e relativa documentazione (`docs/vsphere-memory-tiering-requisiti.md`), checklist di idoneità Brownfield (#52) |
+| Cluster HPC a bassissima latenza *(esterna, raggiungibile)* | `sessione:hpc` | PC del laboratorio (remote-control) | deploy di MTAT sui nodi del laboratorio (es. `z620`); lavora su un altro progetto, riceve richieste via messaggio e issue (#63) |
 | ESXi Admin *(esterna)* | `sessione:esxi-admin` | altro progetto, fuori dal coordinamento | gestione del laboratorio vSphere: accensione/configurazione di vCenter ed ESXi, Memory Tiering sugli host |
 
 Una nuova sessione si aggiunge qui (titolo, etichetta, ruolo) prima di ricevere lavoro. Il titolo
