@@ -3,6 +3,18 @@
 Sessione cloud (claude.ai/code) di coordinamento. Etichetta `sessione:cloud-coordinamento`.
 Regole in `CLAUDE.md`. Voce più recente in alto.
 
+## 2026-12-22 09:00: richiesta di deploy del ricevitore sulla z620 (#63)
+- **Obiettivo**: server MTAT ricevitore (#61) su un nodo del laboratorio, su richiesta di Daniele.
+- **Fatto**:
+  - registrata in `CLAUDE.md` la sessione esterna raggiungibile "Cluster HPC a bassissima
+    latenza" (`sessione:hpc`) ed etichetta creata;
+  - aperta #63 (sub-issue di #57) con comandi, verifiche e regole sul token;
+  - messaggio consegnato alla sessione hpc. Daniele ha autorizzato i messaggi verso le sessioni
+    sui suoi PC.
+- **Verifiche**: nessuna, il deploy non è ancora partito.
+- **Aperto**: la z620 è occupata e hpc procederà alla prima finestra libera. Esito atteso su #63;
+  il token andrà solo a Daniele.
+
 ## 2026-12-20 21:30: webclient di raccolta e server ricevitore (#61)
 - **Obiettivo**: prima versione di #61, su richiesta di Daniele prima di #58: raccogliere presso
   il cliente (vCenter o RVTools) e trasferire al server MTAT.
