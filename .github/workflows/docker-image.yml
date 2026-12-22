@@ -84,6 +84,25 @@ jobs:
             echo "::endgroup::"
           done
 
+      # Non-blocking analysis (#6): with MTAT_ASYNC_ANALYZE=1 every scenario must give the same
+      # results, and a deliberately slow twin must leave ping/heartbeat answering during two
+      # analyses run side by side.
+      - name: Background analyses (MTAT_ASYNC_ANALYZE)
+        run: |
+          C="docker compose -p mtat-twin -f docker-compose.yml -f docker-compose.twin.yml"
+          for f in twin/scenarios/*.json; do
+            name=$(basename "$f" .json)
+            MTAT_TWIN=$name MTAT_ASYNC_ANALYZE=1 $C up -d --force-recreate
+            curl -sf -o /dev/null --retry 30 --retry-all-errors --retry-delay 2 http://127.0.0.1:8601/api/ping
+            if ! node tests/twin-e2e.js "$f" http://127.0.0.1:8601; then $C logs; exit 1; fi
+          done
+          MTAT_TWIN=mixed-90 MTAT_ASYNC_ANALYZE=1 MTAT_TWIN_DELAY_MS=6000 $C up -d --force-recreate
+          curl -sf -o /dev/null --retry 30 --retry-all-errors --retry-delay 2 http://127.0.0.1:8601/api/ping
+          if ! node tests/async-e2e.js twin/scenarios/mixed-90.json http://127.0.0.1:8601 6000; then $C logs; exit 1; fi
+          if $C logs | grep -q CRITICAL; then echo "CRITICAL entries in the engine log"; $C logs; exit 1; fi
+          if $C logs | grep -q 'listener context error'; then echo "listener errors while workers ran"; $C logs; exit 1; fi
+          $C down
+
       # Data Transfer (#61): twin MTAT as collection client -> package -> MTAT server in receiver
       # mode, plus the receiver's refusals (tokens, schema, browser origin, routes per port).
       - name: Data Transfer end to end

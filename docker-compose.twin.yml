@@ -13,6 +13,9 @@ services:
       MTAT_TWIN_SCENARIO: /opt/mtat-twin/scenarios/${MTAT_TWIN:-mixed-90}.json
       # The twin module is found before any other VMware.VimAutomation.Core (none is installed).
       PSModulePath: /opt/mtat-twin/modules
+      # Optional, for tests (#6): background analyses, and a slow twin to prove the engine keeps answering.
+      MTAT_ASYNC_ANALYZE: ${MTAT_ASYNC_ANALYZE:-}
+      MTAT_TWIN_DELAY_MS: ${MTAT_TWIN_DELAY_MS:-}
     volumes:
       - ./twin:/opt/mtat-twin:ro
     ports: !override

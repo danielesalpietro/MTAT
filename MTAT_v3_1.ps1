@@ -181,10 +181,16 @@ try {
 $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 
+# With MTAT_ASYNC_ANALYZE (#6) background workers write to the same log file as the request loop:
+# one shared lock object (handed to the workers by reference) keeps two appends from colliding.
+$LogWriteLock = New-Object object
+
 function Write-DebugLog ($Message) {
     $timestamp = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     $formatted = "[$timestamp] $Message"
-    $formatted | Out-File -FilePath $LogFilePath -Append -Encoding UTF8
+    [System.Threading.Monitor]::Enter($LogWriteLock)
+    try { $formatted | Out-File -FilePath $LogFilePath -Append -Encoding UTF8 }
+    finally { [System.Threading.Monitor]::Exit($LogWriteLock) }
     Write-Terminal $formatted "Cyan"
 }
 
@@ -930,6 +936,114 @@ $LoginHtml = @'
 </html>
 '@
 
+# ==========================================
+# --- NON-BLOCKING ANALYSIS (#6) ---
+# ==========================================
+# The request loop serves one request at a time, so an analysis of a big cluster (Get-Stat calls
+# allowed up to 30 minutes) used to freeze ping, heartbeat and every other user of a shared
+# container. With MTAT_ASYNC_ANALYZE=1 the loop hands /api/analyze to a background runspace and
+# goes straight back to serving: the handler code, the request and the response are the same, only
+# the thread changes, so the UI needs nothing new. MTAT_ANALYZE_WORKERS (default 2) caps how many
+# analyses run at once; more wait in the pool's queue. Unset = the original single-threaded engine.
+# PowerCLI sessions belong to the runspace that opened them, so each worker joins the engine's own
+# vCenter session through its session secret (Connect-VIServer -Session): no credentials are kept
+# or passed around, and disconnecting on Step 1 ends that session for the workers as well.
+$global:AsyncAnalyze = ($env:MTAT_ASYNC_ANALYZE -in @('1', 'true', 'yes'))
+$global:AnalyzeWorkers = 2
+if ($env:MTAT_ANALYZE_WORKERS -match '^\d+$' -and [int]$env:MTAT_ANALYZE_WORKERS -ge 1) { $global:AnalyzeWorkers = [int]$env:MTAT_ANALYZE_WORKERS }
+$global:AnalyzePool = $null
+$global:BackgroundAnalyses = New-Object System.Collections.Generic.List[object]
+
+function Get-VIServerSecret($ViServer) {
+    if ($null -eq $ViServer) { return $null }
+    if ($ViServer.PSObject.Properties['SessionSecret'] -and $ViServer.SessionSecret) { return "$($ViServer.SessionSecret)" }
+    if ($ViServer.PSObject.Properties['SessionId'] -and $ViServer.SessionId) { return "$($ViServer.SessionId)" }
+    return $null
+}
+
+# Runs in the worker runspace: join the engine's vCenter session, then run the unchanged handler.
+$BackgroundAnalysisWrapper = @'
+param($HandlerCode, $Body, $Response, $Server, $Secret)
+$ErrorActionPreference = 'Stop'
+$WarningPreference = 'SilentlyContinue'
+try {
+    if (-not (Get-Module VMware.VimAutomation.Core)) {
+        Import-Module VMware.VimAutomation.Core -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null
+        Set-PowerCLIConfiguration -Scope Session -DefaultVIServerMode Multiple -InvalidCertificateAction Ignore -ParticipateInCEIP $false -WebOperationTimeoutSeconds 1800 -Confirm:$false | Out-Null
+    }
+    $current = @($global:DefaultVIServers) | Where-Object { $_ -and $_.Name -eq $Server -and $_.IsConnected } | Select-Object -First 1
+    if ($null -eq $current -or (Get-VIServerSecret $current) -ne $Secret) {
+        [void](Connect-VIServer -Server $Server -Session $Secret -WarningAction SilentlyContinue -ErrorAction Stop)
+    }
+} catch {
+    Write-DebugLog "[analyze] Background worker could not join the vCenter session of '$Server': $(Get-FullExceptionText $_)"
+    Send-JsonResponse -Response $Response -Object @{ error = "The analysis worker could not reuse the vCenter session of '$Server' ($(Get-FullExceptionText $_)). Reconnect on Step 1 and try again." }
+    return
+}
+& ([scriptblock]::Create($HandlerCode)) $Body $Response
+'@
+
+function Initialize-AnalyzePool {
+    if ($null -ne $global:AnalyzePool) { return }
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    # Every function of this script (not those of modules: PowerCLI is imported per worker).
+    foreach ($fn in (Get-ChildItem function: | Where-Object { -not $_.ModuleName })) {
+        $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fn.Name, $fn.Definition)))
+    }
+    # The script's settings (paths, MTAT_* switches, the log lock...), as they are now. Automatic
+    # variables are left to the worker's own, and so are the objects that belong to this thread.
+    $probe = [powershell]::Create()
+    try { $automatic = @($probe.AddScript('Get-Variable | ForEach-Object Name').Invoke()) } finally { $probe.Dispose() }
+    $skip = @('DefaultVIServer', 'DefaultVIServers', 'listener', 'context', 'contextAsync', 'req', 'res', 'body', 'payload',
+              'AnalyzePool', 'BackgroundAnalyses', 'UiSessions', 'LoginFailures', 'iss', 'probe', 'automatic', 'skip', 'seen', 'fn', 'v')
+    $seen = @{}
+    foreach ($v in @(Get-Variable -Scope Script) + @(Get-Variable -Scope Global)) {
+        if ($seen.ContainsKey($v.Name) -or $automatic -contains $v.Name -or $skip -contains $v.Name) { continue }
+        if ($v.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) { continue }
+        $seen[$v.Name] = $true
+        $iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($v.Name, $v.Value, $null)))
+    }
+    # Passing $Host keeps Write-Host (the terminal log lines) on the engine's own console.
+    $pool = [runspacefactory]::CreateRunspacePool(1, $global:AnalyzeWorkers, $iss, $Host)
+    $pool.Open()
+    $global:AnalyzePool = $pool
+    Write-DebugLog "[+] Background analysis pool ready ($($global:AnalyzeWorkers) worker(s), MTAT_ASYNC_ANALYZE=1)."
+}
+
+function Start-BackgroundAnalysis([scriptblock]$Handler, [string]$Body, $Response, [string]$Server, [string]$Secret) {
+    Initialize-AnalyzePool
+    $ps = [powershell]::Create()
+    $ps.RunspacePool = $global:AnalyzePool
+    [void]$ps.AddScript($BackgroundAnalysisWrapper).AddArgument($Handler.ToString()).AddArgument($Body).AddArgument($Response).AddArgument($Server).AddArgument($Secret)
+    $handle = $ps.BeginInvoke()
+    $global:BackgroundAnalyses.Add(@{ PS = $ps; Handle = $handle; Response = $Response; Started = (Get-Date); Server = $Server })
+    Write-DebugLog "[analyze] Handed to a background worker ($($global:BackgroundAnalyses.Count) running or queued)."
+}
+
+# Called from the request loop: collects finished workers. A worker answers its own request; this
+# only logs what escaped it and makes sure no response is left open.
+function Update-BackgroundAnalyses {
+    if ($global:BackgroundAnalyses.Count -eq 0) { return }
+    # This runs inside the wait for the next connection: anything thrown here would be taken for a
+    # listener error, so nothing may escape. ToArray(), not @(): wrapping a generic List in @() makes
+    # PowerShell's binder fail with "Argument types do not match".
+    try { $finished = $global:BackgroundAnalyses.ToArray() | Where-Object { $_.Handle.IsCompleted } }
+    catch { Write-DebugLog "[analyze] Could not check the background workers: $(Get-FullExceptionText $_)"; return }
+    foreach ($job in $finished) {
+        try {
+            [void]$job.PS.EndInvoke($job.Handle)
+            foreach ($err in $job.PS.Streams.Error) { Write-DebugLog "[analyze] Background worker error: $(Get-FullExceptionText $err)" }
+        } catch {
+            Write-DebugLog "[analyze] Background worker failed: $(Get-FullExceptionText $_)"
+            Send-JsonResponse -Response $job.Response -Object @{ error = (Add-KnownIssueHints (Get-FullExceptionText $_)) }
+        } finally {
+            try { $job.PS.Dispose() } catch {}
+            [void]$global:BackgroundAnalyses.Remove($job)
+        }
+        Write-DebugLog "[analyze] Background analysis finished after $([math]::Round(((Get-Date) - $job.Started).TotalSeconds, 1)) s."
+    }
+}
+
 $url = "http://127.0.0.1:$targetPort/"
 $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add("http://$($bindHost):$targetPort/")
@@ -964,6 +1078,7 @@ if ($global:Headless) {
     if ($global:ReceiverPort -gt 0) { Write-Terminal "[*] Receiver mode: package uploads accepted on port $($global:ReceiverPort) (tokens: $($global:UploadTokensFile))." "Green" }
     if ($global:ClientMode) { Write-Terminal "[*] Client mode: the Data Transfer tab can send collected data to an MTAT server." "Green" }
     if ($global:SaveResults) { Write-Terminal "[*] Saved analyses: every completed analysis is kept in $($global:InboxDir)." "Green" }
+    if ($global:AsyncAnalyze) { Write-Terminal "[*] Non-blocking analysis: up to $($global:AnalyzeWorkers) analyses run in the background while the engine keeps answering." "Green" }
     Write-Terminal "===========================================================" "Cyan"
 } else {
     Write-Terminal "[*] Launching MTAT interface in your default web browser..." "Green"
@@ -4734,6 +4849,7 @@ while ($listener.IsListening) {
         while (-not $contextAsync.IsCompleted) {
             Start-Sleep -Milliseconds 200
             Update-VersionCheckJobStatus
+            Update-BackgroundAnalyses
             $secondsSincePulse = ((Get-Date) - $lastHeartbeat).TotalSeconds
 
             # In headless/container mode the engine is a long-running service shared by whoever
@@ -5062,9 +5178,13 @@ while ($listener.IsListening) {
             }
         }
         elseif ($req.HttpMethod -eq "POST" -and $rawPath -eq "api/analyze") {
+            $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+            try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            # The handler is a script block so that MTAT_ASYNC_ANALYZE (#6) can run the very same code
+            # on a background worker; without it, it runs right here as it always did.
+            $analyzeHandler = {
+            param($body, $res)
             try {
-                $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
-                try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
                 $payload = $body | ConvertFrom-Json
 
                 $clusterComposite = $payload.cluster
@@ -5479,6 +5599,20 @@ while ($listener.IsListening) {
                 Send-JsonResponse -Response $res -Object $analysisResult
             } catch {
                 Send-JsonResponse -Response $res -Object @{ error = (Add-KnownIssueHints (Get-FullExceptionText $_)) }
+            }
+            }
+            $asyncServer = $null; $asyncSecret = $null
+            if ($global:AsyncAnalyze) {
+                # Only a request naming a live engine session goes to a worker: anything else fails
+                # fast in the handler with its usual message, so it can just as well run here.
+                $asyncServer = try { "$(($body | ConvertFrom-Json).cluster)".Split('|')[0] } catch { $null }
+                $asyncView = $global:DefaultVIServers | Where-Object { $asyncServer -and $_.Name -eq $asyncServer -and $_.IsConnected } | Select-Object -First 1
+                $asyncSecret = Get-VIServerSecret $asyncView
+            }
+            if ($asyncSecret) {
+                Start-BackgroundAnalysis -Handler $analyzeHandler -Body $body -Response $res -Server $asyncServer -Secret $asyncSecret
+            } else {
+                & $analyzeHandler $body $res
             }
         }
         else {

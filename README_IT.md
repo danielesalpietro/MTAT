@@ -152,6 +152,8 @@ Di default MTAT non chiede di accedere, per questo il compose lo pubblica solo s
   una CA locale di Caddy, oppure si monta il proprio.
 - **Analisi salvate** (`MTAT_SAVE_RESULTS=1`): ogni analisi completata viene conservata nel volume dati.
   Sopravvive al browser e ai riavvii, e si riapre dalla tab **5. Data Transfer**.
+- **Analisi in background** (`MTAT_ASYNC_ANALYZE=1`): le analisi girano su thread separati. Un'analisi
+  lunga di un utente non blocca più il motore per gli altri né per l'healthcheck.
 
 ```bash
 MTAT_PUBLIC_HOST=mtat.example.com docker compose -f docker-compose.yml -f docker-compose.secure.yml up -d --build
@@ -222,7 +224,8 @@ La CI (`.github/workflows/docker-image.yml`):
 - costruisce l'immagine reale ed esegue uno smoke test;
 - esegue gli unit test;
 - esegue end-to-end tutti gli scenari del gemello, il trasferimento dati da un client gemello a un
-  server e il servizio condiviso (accesso, proxy HTTPS, analisi salvate) sul gemello.
+  server, il servizio condiviso (accesso, proxy HTTPS, analisi salvate) e le analisi in background
+  sul gemello.
 
 Le regole del progetto sono in [`CLAUDE.md`](CLAUDE.md): issue, sessioni, logbook, convenzioni di
 commit, fine riga CRLF dello script.

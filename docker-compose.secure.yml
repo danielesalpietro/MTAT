@@ -1,5 +1,6 @@
 # MTAT as a shared service (#58): sign-in required, HTTPS through a Caddy reverse proxy, every
-# analysis saved in the data volume. The engine itself is no longer published: only the proxy is.
+# analysis saved in the data volume, analyses in the background (#6). The engine itself is no
+# longer published: only the proxy is.
 #   MTAT_PUBLIC_HOST=mtat.example.com docker compose -f docker-compose.yml -f docker-compose.secure.yml up -d --build
 #   docker compose -f docker-compose.yml -f docker-compose.secure.yml exec mtat pwsh -NoProfile -File /opt/mtat/new-ui-user.ps1 -User daniele
 #   then browse to https://mtat.example.com:8443
@@ -12,6 +13,9 @@ services:
       MTAT_TRUST_PROXY: "1"
       MTAT_SAVE_RESULTS: ${MTAT_SAVE_RESULTS:-1}
       MTAT_SESSION_HOURS: ${MTAT_SESSION_HOURS:-8}
+      # Several users: an analysis must not freeze the engine for the others (#6).
+      MTAT_ASYNC_ANALYZE: ${MTAT_ASYNC_ANALYZE:-1}
+      MTAT_ANALYZE_WORKERS: ${MTAT_ANALYZE_WORKERS:-2}
       MTAT_ALLOWED_HOSTS: ${MTAT_PUBLIC_HOST:?set MTAT_PUBLIC_HOST to the name clients use for this server}
     # Only the proxy is published; it reaches the engine on the compose network.
     ports: !reset []

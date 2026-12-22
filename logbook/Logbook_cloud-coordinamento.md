@@ -3,6 +3,20 @@
 Sessione cloud (claude.ai/code) di coordinamento. Etichetta `sessione:cloud-coordinamento`.
 Regole in `CLAUDE.md`. Voce più recente in alto.
 
+## 2026-12-22 15:10: #6 analisi non bloccante
+- **Obiettivo**: far sì che un'analisi lunga non blocchi il motore (ping, heartbeat, altri utenti, healthcheck): punto rimasto aperto di #58.
+- **Fatto**:
+  - `MTAT_ASYNC_ANALYZE=1`: l'handler di `/api/analyze` (codice invariato, ora in uno script block) gira in un RunspacePool di `MTAT_ANALYZE_WORKERS` (default 2). Il worker entra nella sessione vCenter del motore con `Connect-VIServer -Session` e risponde da sé. Il loop principale raccoglie i worker finiti. Lock condiviso sul file di log;
+  - gemello: `Connect-VIServer -Session` (accetta solo il secret che ha emesso), `SessionSecret` sulle sessioni, `MTAT_TWIN_DELAY_MS` per rallentare le analisi;
+  - `tests/async-e2e.js`, passo CI "Background analyses"; profilo `secure` con async attivo; documentazione.
+- **Verifiche**:
+  - async-e2e (gemello lento 6 s, due analisi parallele): ping e heartbeat a circa 200 ms durante le analisi, che durano 6,8 s ciascuna (quindi parallele), risultati identici;
+  - twin-e2e dei 3 scenari OK sia con async spento sia acceso; 0 CRITICAL, 0 errori del listener;
+  - secure e2e ALL OK, analisi salvata dal worker presente anche dopo il riavvio; transfer-e2e ALL OK;
+  - analisi senza sessione con async acceso: errore immediato come prima (non passa al worker).
+  - Bug trovati e corretti durante lo sviluppo: `@()` su `List[object]` nel loop di attesa ("Argument types do not match", in ciclo); parametro `$Session` del gemello in conflitto con la variabile `$session`.
+- **Aperto**: `Connect-VIServer -Session` non è provato con PowerCLI reale e un vCenter vero (per questo l'async è opt-in); PS 5.1 non provato.
+
 ## 2026-12-22 09:50: #58 servizio condiviso (accesso, HTTPS, analisi salvate)
 - **Obiettivo**: rendere il container condivisibile da un team: accesso alla UI, TLS, analisi salvate nel volume (#58, epic #57).
 - **Fatto**:

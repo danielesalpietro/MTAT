@@ -77,6 +77,8 @@ pubblica può stare su `0.0.0.0`.
 | `MTAT_COOKIE_SECURE` | non impostata | `1`: cookie `Secure` (impostata dal profilo, perché la UI è servita in HTTPS) |
 | `MTAT_TRUST_PROXY` | non impostata | `1`: indirizzo del client da `X-Forwarded-For`, per il blocco dopo 5 tentativi falliti (solo dietro il proxy) |
 | `MTAT_SAVE_RESULTS` | non impostata (`1` nel profilo) | ogni analisi completata salvata nel volume come pacchetto `mtat-package/1`, cliente `saved` |
+| `MTAT_ASYNC_ANALYZE` | non impostata (`1` nel profilo) | `/api/analyze` gira su un worker in background: ping, heartbeat e gli altri utenti restano serviti (#6) |
+| `MTAT_ANALYZE_WORKERS` | `2` | analisi contemporanee al massimo; le altre aspettano in coda |
 | `MTAT_PUBLIC_HOST` | obbligatoria | nome con cui i client raggiungono il server; diventa anche `MTAT_ALLOWED_HOSTS` |
 | `MTAT_HTTPS_PORT`, `MTAT_HTTPS_PUBLISH_ADDR` | `8443`, `0.0.0.0` | porta e indirizzo pubblicati dal proxy |
 
@@ -97,8 +99,11 @@ pubblica può stare su `0.0.0.0`.
 - **Con il ricevitore** (#61): `-f docker-compose.yml -f docker-compose.receiver.yml -f docker-compose.secure.yml`
   (il file `secure` va per **ultimo**, così azzera le porte pubblicate dal motore). I client inviano
   a `https://<host>:8611` e non serve più `MTAT_UPLOAD_ALLOW_HTTP`.
-- **Non ancora coperto**: le analisi restano sequenziali. Mentre un'analisi è in corso, le altre
-  richieste aspettano (#6).
+- **Analisi in background** (#6): il codice dell'analisi non cambia, cambia solo il thread. Ogni worker
+  entra nella sessione vCenter del motore con il suo session secret (`Connect-VIServer -Session`),
+  quindi non vengono conservate né passate credenziali. Una disconnessione dal passo 1 chiude la
+  sessione anche per i worker. La variabile si può usare anche senza il profilo, per esempio
+  `MTAT_ASYNC_ANALYZE=1 docker compose up -d`.
 
 ## Trasferimento dati: client di raccolta e server (#61)
 

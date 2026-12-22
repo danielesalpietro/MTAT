@@ -143,6 +143,8 @@ By default MTAT has no sign-in, so the compose file publishes it on localhost on
   from its own local CA, or you can mount your own.
 - **Saved analyses** (`MTAT_SAVE_RESULTS=1`): every completed analysis is kept in the data volume.
   It survives the browser and restarts. Reopen it from the **5. Data Transfer** tab.
+- **Background analyses** (`MTAT_ASYNC_ANALYZE=1`): analyses run on worker threads, so one user's
+  long analysis no longer freezes the engine for the others or for the healthcheck.
 
 ```bash
 MTAT_PUBLIC_HOST=mtat.example.com docker compose -f docker-compose.yml -f docker-compose.secure.yml up -d --build
@@ -213,7 +215,7 @@ The CI (`.github/workflows/docker-image.yml`) does three things:
 - builds the real image and runs a smoke test;
 - runs the unit tests;
 - runs every twin scenario end to end, plus the data transfer from a twin client to a server, and
-  the shared service (sign-in, HTTPS proxy, saved analyses) on the twin.
+  the shared service (sign-in, HTTPS proxy, saved analyses) and the background analyses on the twin.
 
 Project rules (issues, sessions, logbook, commit conventions, CRLF line endings of the script) are in
 [`CLAUDE.md`](CLAUDE.md).
