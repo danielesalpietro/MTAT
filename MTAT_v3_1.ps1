@@ -181,10 +181,16 @@ try {
 $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 
+# With MTAT_ASYNC_ANALYZE (#6) background workers write to the same log file as the request loop:
+# one shared lock object (handed to the workers by reference) keeps two appends from colliding.
+$LogWriteLock = New-Object object
+
 function Write-DebugLog ($Message) {
     $timestamp = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     $formatted = "[$timestamp] $Message"
-    $formatted | Out-File -FilePath $LogFilePath -Append -Encoding UTF8
+    [System.Threading.Monitor]::Enter($LogWriteLock)
+    try { $formatted | Out-File -FilePath $LogFilePath -Append -Encoding UTF8 }
+    finally { [System.Threading.Monitor]::Exit($LogWriteLock) }
     Write-Terminal $formatted "Cyan"
 }
 
@@ -294,8 +300,9 @@ function Invoke-WithRetry {
 
 "[+] Starting Production Deployment Profile" | Out-File -FilePath $LogFilePath -Force -Encoding UTF8
 
-function Send-JsonResponse ($Response, $Object, [switch]$AllowCrossOrigin) {
+function Send-JsonResponse ($Response, $Object, [switch]$AllowCrossOrigin, [int]$StatusCode = 200) {
     try {
+        $Response.StatusCode = $StatusCode
         [string]$jsonString = ConvertTo-Json -InputObject $Object -Depth 5 -Compress
         if ([string]::IsNullOrEmpty($jsonString) -or $null -eq $jsonString) {
             $jsonString = '{"error":"Internal engine serialization failure"}'
@@ -454,13 +461,611 @@ function Update-VersionCheckJobStatus {
     }
 }
 
+# ==========================================
+# --- DATA TRANSFER: CLIENT AND RECEIVER (#61)
+# ==========================================
+# Opt-in, like the headless switches above (all unset = original behavior, no new endpoints):
+#   MTAT_CLIENT=1          this engine runs at the customer's site: the "Data Transfer" tab packages
+#                          what was collected (live analyses, MTAT/RVTools imports), optionally with
+#                          pseudonymized names, and sends it to an MTAT server or saves it to a file.
+#                          vCenter credentials never enter a package.
+#   MTAT_UPLOAD_URL        server URL pre-filled in that tab (e.g. https://mtat.example.com:8610)
+#   MTAT_UPLOAD_ALLOW_HTTP=1  allow a plain-http server URL other than localhost (twin, test setups);
+#                          otherwise the upload token would cross the network in clear text.
+#   MTAT_RECEIVER_PORT     this engine is the server: a second port accepts package uploads -- ONLY
+#                          /api/upload and /api/ping are served there, so it can be published
+#                          beyond loopback while the UI port (no login, see above) stays private.
+#                          The Data Transfer tab then lists the received packages (the inbox).
+#   MTAT_UPLOAD_TOKENS_FILE  one token per line: "<customer-alias> <sha256-hex-of-token> [YYYY-MM-DD]"
+#                          (default <MTAT_DATA_DIR>/upload-tokens.txt, see docker/new-upload-token.ps1).
+#                          Re-read on every upload, so removing a line or letting it expire revokes
+#                          the token without a restart. Only hashes are stored.
+#   MTAT_UPLOAD_MAX_MB     largest accepted package (default 20)
+$global:ClientMode = ($env:MTAT_CLIENT -in @('1', 'true', 'yes'))
+$global:UploadAllowHttp = ($env:MTAT_UPLOAD_ALLOW_HTTP -in @('1', 'true', 'yes'))
+$global:ReceiverPort = 0
+if ($env:MTAT_RECEIVER_PORT) { $global:ReceiverPort = [int]$env:MTAT_RECEIVER_PORT }
+$global:UploadTokensFile = if ($env:MTAT_UPLOAD_TOKENS_FILE) { $env:MTAT_UPLOAD_TOKENS_FILE } else { Join-Path $TempDir "upload-tokens.txt" }
+$global:InboxDir = Join-Path $TempDir "inbox"
+$global:UploadMaxBytes = 20MB
+if ($env:MTAT_UPLOAD_MAX_MB) { $global:UploadMaxBytes = [long]([double]$env:MTAT_UPLOAD_MAX_MB * 1MB) }
+$global:PackageSchema = "mtat-package/1"
+# Customer aliases become directory names in the inbox: starting with a letter/digit rules out
+# "." / ".." and hidden names, the character set rules out path separators.
+$global:CustomerAliasPattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+$global:InboxIdPattern = '^\d{8}T\d{6}Z-[0-9a-f]{8}$'
+
+function Get-Sha256Hex([string]$Text) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))
+        return (-join ($bytes | ForEach-Object { $_.ToString('x2') }))
+    } finally { $sha.Dispose() }
+}
+
+# Returns $null for a missing/unknown token, otherwise @{ Customer; Expired }. The token itself is
+# never logged or stored: only its SHA-256 is compared against the tokens file.
+function Find-UploadTokenOwner([string]$Token) {
+    if ([string]::IsNullOrWhiteSpace($Token) -or -not (Test-Path -LiteralPath $global:UploadTokensFile)) { return $null }
+    $hash = Get-Sha256Hex $Token
+    foreach ($line in (Get-Content -LiteralPath $global:UploadTokensFile -ErrorAction SilentlyContinue)) {
+        $trimmed = "$line".Trim()
+        if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+        $fields = $trimmed -split '\s+'
+        if ($fields.Count -lt 2 -or $fields[1].ToLower() -ne $hash) { continue }
+        if ($fields[0] -notmatch $global:CustomerAliasPattern) {
+            Write-DebugLog "[!] Upload token line for '$($fields[0])' ignored: the customer alias is not valid."
+            return $null
+        }
+        $expired = $false
+        if ($fields.Count -ge 3) {
+            $expiry = [datetime]::MinValue
+            if (-not [datetime]::TryParseExact($fields[2], 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$expiry)) {
+                $expired = $true   # an unreadable expiry fails closed
+            } elseif ((Get-Date).ToUniversalTime().Date -gt $expiry.Date) {
+                $expired = $true
+            }
+        }
+        return @{ Customer = $fields[0]; Expired = $expired }
+    }
+    return $null
+}
+
+# Reads a request body up to $MaxBytes (characters, close enough to bytes for a JSON package) --
+# a declared Content-Length is checked first so an oversized upload is refused before reading it.
+function Read-LimitedBody($Request, [long]$MaxBytes = $global:UploadMaxBytes) {
+    if ($Request.ContentLength64 -gt $MaxBytes) { return @{ TooLarge = $true; Text = $null } }
+    $reader = New-Object System.IO.StreamReader($Request.InputStream, [System.Text.Encoding]::UTF8)
+    try {
+        $buffer = New-Object char[] 65536
+        $sb = New-Object System.Text.StringBuilder
+        while (($n = $reader.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            [void]$sb.Append($buffer, 0, $n)
+            if ($sb.Length -gt $MaxBytes) { return @{ TooLarge = $true; Text = $null } }
+        }
+        return @{ TooLarge = $false; Text = $sb.ToString() }
+    } finally { $reader.Dispose() }
+}
+
+# PowerShell 7's ConvertFrom-Json turns ISO date strings into [datetime]; keep them as ISO text.
+function ConvertTo-IsoText($Value) {
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    return "$Value"
+}
+
+# Structural check of a package (the server never trusts the client's own summary: counts are
+# recomputed here). Returns @{ Error = $null; ...summary } or @{ Error = "<reason>" }.
+function Test-TransferPackage([string]$Text) {
+    $pkg = $null
+    try { $pkg = $Text | ConvertFrom-Json -ErrorAction Stop } catch { return @{ Error = "The package is not valid JSON." } }
+    if ($null -eq $pkg -or $pkg -is [array] -or $pkg -isnot [PSCustomObject]) { return @{ Error = "The package must be a JSON object." } }
+    if ("$($pkg.schema)" -ne $global:PackageSchema) { return @{ Error = "Unsupported package schema '$($pkg.schema)' (expected '$($global:PackageSchema)')." } }
+    $clusters = @($pkg.clusters | Where-Object { $null -ne $_ })
+    if ($clusters.Count -eq 0) { return @{ Error = "The package contains no clusters." } }
+    $rangeCount = 0; $hostCount = 0; $vmCount = 0
+    foreach ($c in $clusters) {
+        if ($c -isnot [PSCustomObject] -or $c.ranges -isnot [PSCustomObject]) { return @{ Error = "Every cluster entry needs a 'ranges' object." } }
+        foreach ($p in $c.ranges.PSObject.Properties) {
+            $rangeCount++
+            $hostCount += @($p.Value.hosts | Where-Object { $null -ne $_ }).Count
+            $vmCount += @($p.Value.vms | Where-Object { $null -ne $_ }).Count
+        }
+    }
+    if ($rangeCount -eq 0) { return @{ Error = "The package contains no analyzed ranges." } }
+    $label = "$($pkg.label)"
+    if ($label.Length -gt 200) { $label = $label.Substring(0, 200) }
+    return @{
+        Error = $null; packageId = "$($pkg.packageId)"; createdAt = (ConvertTo-IsoText $pkg.createdAt); label = $label
+        anonymized = [bool]$pkg.anonymized; tool = ("$($pkg.tool.name) $($pkg.tool.version)").Trim()
+        clusters = $clusters.Count; ranges = $rangeCount; hosts = $hostCount; vms = $vmCount
+    }
+}
+
+function Save-InboxPackage([string]$Customer, [string]$Text, $Summary, [string]$Via) {
+    $dir = Join-Path $global:InboxDir $Customer
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $suffix = -join ((1..4) | ForEach-Object { '{0:x2}' -f (Get-Random -Minimum 0 -Maximum 256) })
+    $now = (Get-Date).ToUniversalTime()
+    $id = $now.ToString('yyyyMMddTHHmmssZ') + '-' + $suffix
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Join-Path $dir "$id.json"), $Text, $utf8)
+    $meta = [ordered]@{
+        id = $id; customer = $Customer; receivedAt = $now.ToString('yyyy-MM-ddTHH:mm:ssZ'); via = $Via
+        sizeBytes = $utf8.GetByteCount($Text); packageId = $Summary.packageId; createdAt = $Summary.createdAt
+        label = $Summary.label; anonymized = $Summary.anonymized; tool = $Summary.tool
+        clusters = $Summary.clusters; ranges = $Summary.ranges; hosts = $Summary.hosts; vms = $Summary.vms
+    }
+    [System.IO.File]::WriteAllText((Join-Path $dir "$id.meta.json"), (ConvertTo-Json -InputObject $meta -Compress), $utf8)
+    return $meta
+}
+
+function Get-InboxItems {
+    if (-not (Test-Path -LiteralPath $global:InboxDir)) { return @() }
+    $items = foreach ($f in (Get-ChildItem -LiteralPath $global:InboxDir -Recurse -Filter '*.meta.json' -File -ErrorAction SilentlyContinue)) {
+        try {
+            $m = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
+            $m.receivedAt = ConvertTo-IsoText $m.receivedAt
+            $m.createdAt = ConvertTo-IsoText $m.createdAt
+            $m
+        } catch { Write-DebugLog "[!] Inbox entry '$($f.Name)' unreadable, skipped: $(Get-FullExceptionText $_)" }
+    }
+    return @($items | Sort-Object -Property id -Descending)
+}
+
+function Send-RawJson($Response, [string]$Text, [int]$StatusCode = 200) {
+    try {
+        $buffer = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        $Response.StatusCode = $StatusCode
+        $Response.ContentType = "application/json; charset=utf-8"
+        $Response.ContentLength64 = $buffer.Length
+        $Response.OutputStream.Write($buffer, 0, $buffer.Length)
+        $Response.OutputStream.Flush()
+    } catch {
+        Write-DebugLog "[-] Raw JSON response failed: $(Get-FullExceptionText $_)"
+    } finally {
+        if ($null -ne $Response) { try { $Response.Close() } catch {} }
+    }
+}
+
+# Receiver port: POST /api/upload with "Authorization: Bearer <token>". The customer the package is
+# filed under comes from the token, never from the package, so one customer's token cannot write
+# into another customer's inbox.
+function Invoke-PackageUpload($Request, $Response) {
+    try {
+        $auth = "$($Request.Headers['Authorization'])"
+        $token = if ($auth -match '^\s*Bearer\s+(\S+)\s*$') { $Matches[1] } else { "" }
+        $owner = Find-UploadTokenOwner $token
+        if ($null -eq $owner) {
+            Write-DebugLog "[!] Upload from $($Request.RemoteEndPoint.Address) rejected: missing or unknown upload token."
+            Send-JsonResponse -Response $Response -Object @{ error = "Missing or unknown upload token." } -StatusCode 401
+            return
+        }
+        if ($owner.Expired) {
+            Write-DebugLog "[!] Upload for customer '$($owner.Customer)' rejected: the upload token has expired."
+            Send-JsonResponse -Response $Response -Object @{ error = "The upload token has expired." } -StatusCode 403
+            return
+        }
+        $read = Read-LimitedBody $Request
+        if ($read.TooLarge) {
+            Send-JsonResponse -Response $Response -Object @{ error = "Package larger than the server limit ($([math]::Round($global:UploadMaxBytes / 1MB, 1)) MB)." } -StatusCode 413
+            return
+        }
+        $check = Test-TransferPackage $read.Text
+        if ($check.Error) {
+            Write-DebugLog "[!] Upload for customer '$($owner.Customer)' rejected: $($check.Error)"
+            Send-JsonResponse -Response $Response -Object @{ error = $check.Error } -StatusCode 400
+            return
+        }
+        $meta = Save-InboxPackage -Customer $owner.Customer -Text $read.Text -Summary $check -Via "upload"
+        Write-DebugLog "[transfer] Package $($meta.id) received for customer '$($owner.Customer)': $($check.clusters) cluster(s), $($check.ranges) range(s), $($check.hosts) host(s), $($check.vms) VM(s), anonymized=$($check.anonymized)."
+        Send-JsonResponse -Response $Response -Object @{ id = $meta.id; customer = $meta.customer; receivedAt = $meta.receivedAt } -StatusCode 201
+    } catch {
+        Write-DebugLog "[-] Upload handling failed: $(Get-FullExceptionText $_)"
+        Send-JsonResponse -Response $Response -Object @{ error = "The server could not store the package." } -StatusCode 500
+    }
+}
+
+# Client mode: the browser hands the package to its own engine, which forwards it server-to-server
+# (a browser cannot POST to another origin through the server's guard, and this way the token only
+# travels from this engine to the server).
+function Invoke-PackageSend($Request, $Response) {
+    $target = "$($Request.Headers['X-MTAT-Upload-Url'])".Trim()
+    $auth = "$($Request.Headers['Authorization'])".Trim()
+    $uri = $null
+    if (-not [Uri]::TryCreate($target, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -notin @('http', 'https')) {
+        Send-JsonResponse -Response $Response -Object @{ error = "The server URL must be an absolute http(s) URL, e.g. https://mtat.example.com:8610" } -StatusCode 400
+        return
+    }
+    if ($uri.Scheme -eq 'http' -and -not $uri.IsLoopback -and -not $global:UploadAllowHttp) {
+        Send-JsonResponse -Response $Response -Object @{ error = "Plain http is only allowed to localhost: the upload token would travel in clear text. Use https (or set MTAT_UPLOAD_ALLOW_HTTP=1 for a test setup)." } -StatusCode 400
+        return
+    }
+    if ($auth -notmatch '^Bearer\s+\S+$') {
+        Send-JsonResponse -Response $Response -Object @{ error = "An upload token is required (ask the MTAT server administrator for one)." } -StatusCode 400
+        return
+    }
+    $read = Read-LimitedBody $Request
+    if ($read.TooLarge) {
+        Send-JsonResponse -Response $Response -Object @{ error = "Package larger than $([math]::Round($global:UploadMaxBytes / 1MB, 1)) MB (MTAT_UPLOAD_MAX_MB)." } -StatusCode 413
+        return
+    }
+    $check = Test-TransferPackage $read.Text
+    if ($check.Error) {
+        Send-JsonResponse -Response $Response -Object @{ error = $check.Error } -StatusCode 400
+        return
+    }
+    $endpoint = $uri.GetLeftPart([UriPartial]::Path).TrimEnd('/') + '/api/upload'
+    Write-DebugLog "[transfer] Sending package to $($uri.Scheme)://$($uri.Authority): $($check.clusters) cluster(s), $($check.hosts) host(s), $($check.vms) VM(s), anonymized=$($check.anonymized)."
+    try {
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            # Windows PowerShell 5.1 (the desktop .exe) may still default to TLS 1.0.
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
+        # No redirects: a redirect would carry the Authorization header to wherever it points.
+        $r = Invoke-WebRequest -Uri $endpoint -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($read.Text)) `
+            -ContentType 'application/json; charset=utf-8' -Headers @{ Authorization = $auth } `
+            -TimeoutSec 120 -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop
+        $out = $r.Content | ConvertFrom-Json
+        Write-DebugLog "[transfer] Package accepted by the server as $($out.id) (customer '$($out.customer)')."
+        Send-JsonResponse -Response $Response -Object @{ status = "sent"; id = "$($out.id)"; customer = "$($out.customer)"; server = $uri.Authority }
+    } catch {
+        $code = $null
+        try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch {}
+        $detail = $null
+        try { if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $detail = ($_.ErrorDetails.Message | ConvertFrom-Json).error } } catch {}
+        $msg = if ($code) { "The server answered HTTP $code" + $(if ($detail) { ": $detail" } else { "." }) } else { "Could not reach the server: $($_.Exception.Message)" }
+        Write-DebugLog "[transfer] Send failed: $msg"
+        Send-JsonResponse -Response $Response -Object @{ error = $msg; serverStatus = $code } -StatusCode 502
+    }
+}
+
+# ==========================================
+# --- UI SIGN-IN AND SAVED ANALYSES (#58) ---
+# ==========================================
+# Opt-in like the switches above (all unset = original behavior):
+#   MTAT_AUTH=1            the UI and its API require signing in (GET /api/ping stays open for the
+#                          container healthcheck). Users live in MTAT_AUTH_USERS_FILE (default
+#                          <MTAT_DATA_DIR>/ui-users.txt), one "<user> pbkdf2-sha256$<iter>$<salt>$<hash>"
+#                          per line, managed with docker/new-ui-user.ps1. The file is re-read when it
+#                          changes: removing a user also ends that user's open sessions.
+#   MTAT_SESSION_HOURS     sign-in lifetime (default 8). Sessions live in memory only, so a restart
+#                          signs everybody out.
+#   MTAT_COOKIE_SECURE=1   mark the session cookie Secure (set when the UI is served over HTTPS
+#                          through the reverse proxy of docker-compose.secure.yml).
+#   MTAT_TRUST_PROXY=1     take the client address from X-Forwarded-For (only behind that proxy):
+#                          otherwise every client looks like the proxy to the sign-in lockout.
+#   MTAT_SAVE_RESULTS=1    every completed analysis is also saved in the data volume as a package
+#                          (customer "saved" in the inbox), so it survives the browser and restarts
+#                          and can be reopened from the Data Transfer tab. These files hold real
+#                          vCenter/host/VM names: the volume is as sensitive as the vCenter inventory.
+$global:AuthEnabled = ($env:MTAT_AUTH -in @('1', 'true', 'yes'))
+$global:CookieSecure = ($env:MTAT_COOKIE_SECURE -in @('1', 'true', 'yes'))
+$global:TrustProxy = ($env:MTAT_TRUST_PROXY -in @('1', 'true', 'yes'))
+$global:SaveResults = ($env:MTAT_SAVE_RESULTS -in @('1', 'true', 'yes'))
+$global:InboxEnabled = ($global:ReceiverPort -gt 0 -or $global:SaveResults)
+$global:UiUsersFile = if ($env:MTAT_AUTH_USERS_FILE) { $env:MTAT_AUTH_USERS_FILE } else { Join-Path $TempDir "ui-users.txt" }
+$global:SessionHours = 8
+if ($env:MTAT_SESSION_HOURS) { $global:SessionHours = [double]$env:MTAT_SESSION_HOURS }
+$global:UserNamePattern = '^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$'
+# Session tokens are case-sensitive: an ordinal dictionary, not a PowerShell hashtable.
+$global:UiSessions = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
+$global:LoginFailures = @{}
+$global:UiUsersCache = @{ Stamp = $null; Users = @{} }
+
+function Get-Pbkdf2Bytes([string]$Password, [byte[]]$Salt, [int]$Iterations) {
+    $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes(([System.Text.Encoding]::UTF8.GetBytes($Password)), $Salt, $Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    try { return $kdf.GetBytes(32) } finally { $kdf.Dispose() }
+}
+
+function Test-PasswordHash([string]$Password, [string]$Stored) {
+    $parts = $Stored.Split('$')
+    if ($parts.Count -ne 4 -or $parts[0] -ne 'pbkdf2-sha256') { return $false }
+    try {
+        $iterations = [int]$parts[1]; $salt = [Convert]::FromBase64String($parts[2]); $expected = [Convert]::FromBase64String($parts[3])
+    } catch { return $false }
+    $actual = Get-Pbkdf2Bytes $Password $salt $iterations
+    if ($actual.Length -ne $expected.Length) { return $false }
+    $diff = 0
+    for ($i = 0; $i -lt $actual.Length; $i++) { $diff = $diff -bor ($actual[$i] -bxor $expected[$i]) }
+    return ($diff -eq 0)
+}
+
+# Users file, re-read only when it changes (size + timestamp).
+function Get-UiUsers {
+    if (-not (Test-Path -LiteralPath $global:UiUsersFile)) { $global:UiUsersCache = @{ Stamp = $null; Users = @{} }; return $global:UiUsersCache.Users }
+    $item = Get-Item -LiteralPath $global:UiUsersFile
+    $stamp = "$($item.LastWriteTimeUtc.Ticks)/$($item.Length)"
+    if ($global:UiUsersCache.Stamp -ne $stamp) {
+        $users = @{}
+        foreach ($line in (Get-Content -LiteralPath $global:UiUsersFile -ErrorAction SilentlyContinue)) {
+            $trimmed = "$line".Trim()
+            if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+            $fields = $trimmed -split '\s+'
+            if ($fields.Count -ge 2 -and $fields[0] -match $global:UserNamePattern) { $users[$fields[0]] = $fields[1] }
+        }
+        $global:UiUsersCache = @{ Stamp = $stamp; Users = $users }
+    }
+    return $global:UiUsersCache.Users
+}
+
+function Get-CookieValue($Request, [string]$Name) {
+    foreach ($pair in ("$($Request.Headers['Cookie'])" -split ';')) {
+        $kv = $pair.Trim() -split '=', 2
+        if ($kv.Count -eq 2 -and $kv[0] -eq $Name) { return $kv[1] }
+    }
+    return $null
+}
+
+function Get-ClientAddress($Request) {
+    if ($global:TrustProxy -and $Request.Headers['X-Forwarded-For']) { return ("$($Request.Headers['X-Forwarded-For'])" -split ',')[0].Trim() }
+    return "$($Request.RemoteEndPoint.Address)"
+}
+
+function Get-UiSessionUser($Request) {
+    $token = Get-CookieValue $Request 'mtat_session'
+    if (-not $token -or -not $global:UiSessions.ContainsKey($token)) { return $null }
+    $session = $global:UiSessions[$token]
+    if ($session.Expires -lt (Get-Date) -or -not (Get-UiUsers).ContainsKey($session.User)) {
+        [void]$global:UiSessions.Remove($token)
+        return $null
+    }
+    return $session.User
+}
+
+function Get-SessionCookie([string]$Value, [int]$MaxAgeSeconds) {
+    $cookie = "mtat_session=$Value; Path=/; HttpOnly; SameSite=Strict; Max-Age=$MaxAgeSeconds"
+    if ($global:CookieSecure) { $cookie += "; Secure" }
+    return $cookie
+}
+
+# POST /api/login {user, password}. Five failures from one address lock it out for 60 seconds.
+function Invoke-UiLogin($Request, $Response) {
+    $client = Get-ClientAddress $Request
+    $now = Get-Date
+    $fail = $global:LoginFailures[$client]
+    if ($fail -and $fail.Until -and $fail.Until -gt $now) {
+        Send-JsonResponse -Response $Response -Object @{ error = "Too many failed sign-ins: try again in $([math]::Ceiling(($fail.Until - $now).TotalSeconds)) s." } -StatusCode 429
+        return
+    }
+    $read = Read-LimitedBody $Request 16384
+    $body = $null
+    if (-not $read.TooLarge) { try { $body = $read.Text | ConvertFrom-Json } catch { } }
+    $user = "$($body.user)".Trim(); $password = "$($body.password)"
+    $users = Get-UiUsers
+    $ok = $false
+    if ($user -match $global:UserNamePattern -and $password -and $users.ContainsKey($user)) {
+        $ok = Test-PasswordHash $password $users[$user]
+    } else {
+        # Same work for an unknown user, so response time does not reveal which names exist.
+        [void](Get-Pbkdf2Bytes "x" ([byte[]](1..16)) 210000)
+    }
+    if (-not $ok) {
+        if (-not $fail -or ($fail.Until -and $fail.Until -le $now)) { $fail = @{ Count = 0; Until = $null } }
+        $fail.Count++
+        if ($fail.Count -ge 5) { $fail.Until = $now.AddSeconds(60); $fail.Count = 0 }
+        $global:LoginFailures[$client] = $fail
+        $logUser = if ($user -match $global:UserNamePattern) { $user } else { "(invalid name)" }
+        Write-DebugLog "[auth] Failed sign-in for '$logUser' from $client."
+        Send-JsonResponse -Response $Response -Object @{ error = "Wrong user name or password." } -StatusCode 401
+        return
+    }
+    $global:LoginFailures.Remove($client)
+    foreach ($k in @($global:UiSessions.Keys)) { if ($global:UiSessions[$k].Expires -lt $now) { [void]$global:UiSessions.Remove($k) } }
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $token = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    $global:UiSessions[$token] = @{ User = $user; Expires = $now.AddHours($global:SessionHours) }
+    $Response.Headers.Add("Set-Cookie", (Get-SessionCookie $token ([int]($global:SessionHours * 3600))))
+    Write-DebugLog "[auth] '$user' signed in from $client."
+    Send-JsonResponse -Response $Response -Object @{ status = "ok"; user = $user }
+}
+
+function Invoke-UiLogout($Request, $Response) {
+    $token = Get-CookieValue $Request 'mtat_session'
+    if ($token -and $global:UiSessions.ContainsKey($token)) {
+        Write-DebugLog "[auth] '$($global:UiSessions[$token].User)' signed out."
+        [void]$global:UiSessions.Remove($token)
+    }
+    $Response.Headers.Add("Set-Cookie", (Get-SessionCookie "" 0))
+    Send-JsonResponse -Response $Response -Object @{ status = "signed-out" }
+}
+
+# One completed analysis (one cluster, one range) stored as a package in the inbox under the
+# "saved" alias: the same format, listing and loading as the packages received from clients.
+function Save-AnalysisResult([string]$Server, [string]$Cluster, [string]$Range, $Result) {
+    try {
+        $pkg = [ordered]@{
+            schema = $global:PackageSchema; packageId = ([guid]::NewGuid().ToString('N'))
+            createdAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            tool = @{ name = "MTAT"; version = "3.1" }; label = "Saved analysis: $Range"
+            anonymized = $false; pseudonymStable = $false
+            summary = @{ clusters = 1; ranges = 1; hosts = @($Result.hosts).Count; vms = @($Result.vms).Count }
+            clusters = @([ordered]@{ server = $Server; cluster = $Cluster; sourceType = "vcenter"; lastRange = $Range; ranges = @{ $Range = $Result } })
+        }
+        $text = ConvertTo-Json -InputObject $pkg -Depth 12 -Compress
+        $check = Test-TransferPackage $text
+        if ($check.Error) { Write-DebugLog "[save] Analysis of '$Cluster' / '$Range' not saved: $($check.Error)"; return }
+        $meta = Save-InboxPackage -Customer "saved" -Text $text -Summary $check -Via "analysis"
+        Write-DebugLog "[save] Analysis of '$Cluster' / '$Range' saved as $($meta.id)."
+    } catch {
+        # Saving is a convenience: a full disk must not cost the user the analysis result itself.
+        Write-DebugLog "[save] Analysis of '$Cluster' / '$Range' could not be saved: $(Get-FullExceptionText $_)"
+    }
+}
+
+$LoginHtml = @'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTAT - Sign in</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; background: #f4f6f8; color: #1f2933; margin: 0; }
+  .card { max-width: 360px; margin: 12vh auto; background: #fff; border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.08); padding: 32px; }
+  h1 { font-size: 20px; margin: 0 0 4px; } p { color: #52606d; font-size: 13px; margin: 0 0 24px; }
+  label { display: block; font-size: 12px; font-weight: bold; margin: 14px 0 6px; text-transform: uppercase; color: #52606d; }
+  input { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd2d9; border-radius: 4px; font-size: 14px; }
+  button { margin-top: 22px; width: 100%; padding: 11px; border: 0; border-radius: 4px; background: #0b6bcb; color: #fff; font-weight: bold; font-size: 14px; cursor: pointer; }
+  #err { color: #c0392b; font-size: 13px; font-weight: bold; margin-top: 14px; min-height: 18px; }
+  @media (prefers-color-scheme: dark) { body { background: #16191d; color: #e4e7eb; } .card { background: #1f2329; } input { background: #16191d; color: #e4e7eb; border-color: #3a4048; } p, label { color: #9aa5b1; } }
+</style>
+</head>
+<body>
+<form class="card" id="f">
+  <h1>Memory Tiering Assessment Tool</h1>
+  <p>Sign in to continue.</p>
+  <label for="u">User name</label><input id="u" autocomplete="username" required autofocus>
+  <label for="p">Password</label><input id="p" type="password" autocomplete="current-password" required>
+  <button type="submit" id="b">Sign in</button>
+  <div id="err" role="alert" aria-live="polite"></div>
+</form>
+<script>
+  document.getElementById('f').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var b = document.getElementById('b'), err = document.getElementById('err');
+    b.disabled = true; err.textContent = '';
+    fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: document.getElementById('u').value, password: document.getElementById('p').value }) })
+    .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, d: d }; }); })
+    .then(function(x) { if (x.ok) { location.href = '/'; } else { err.textContent = x.d.error || 'Sign-in failed.'; b.disabled = false; } })
+    .catch(function() { err.textContent = 'The engine did not answer.'; b.disabled = false; });
+  });
+</script>
+</body>
+</html>
+'@
+
+# ==========================================
+# --- NON-BLOCKING ANALYSIS (#6) ---
+# ==========================================
+# The request loop serves one request at a time, so an analysis of a big cluster (Get-Stat calls
+# allowed up to 30 minutes) used to freeze ping, heartbeat and every other user of a shared
+# container. With MTAT_ASYNC_ANALYZE=1 the loop hands /api/analyze to a background runspace and
+# goes straight back to serving: the handler code, the request and the response are the same, only
+# the thread changes, so the UI needs nothing new. MTAT_ANALYZE_WORKERS (default 2) caps how many
+# analyses run at once; more wait in the pool's queue. Unset = the original single-threaded engine.
+# PowerCLI sessions belong to the runspace that opened them, so each worker joins the engine's own
+# vCenter session through its session secret (Connect-VIServer -Session): no credentials are kept
+# or passed around, and disconnecting on Step 1 ends that session for the workers as well.
+$global:AsyncAnalyze = ($env:MTAT_ASYNC_ANALYZE -in @('1', 'true', 'yes'))
+$global:AnalyzeWorkers = 2
+if ($env:MTAT_ANALYZE_WORKERS -match '^\d+$' -and [int]$env:MTAT_ANALYZE_WORKERS -ge 1) { $global:AnalyzeWorkers = [int]$env:MTAT_ANALYZE_WORKERS }
+$global:AnalyzePool = $null
+$global:BackgroundAnalyses = New-Object System.Collections.Generic.List[object]
+
+function Get-VIServerSecret($ViServer) {
+    if ($null -eq $ViServer) { return $null }
+    if ($ViServer.PSObject.Properties['SessionSecret'] -and $ViServer.SessionSecret) { return "$($ViServer.SessionSecret)" }
+    if ($ViServer.PSObject.Properties['SessionId'] -and $ViServer.SessionId) { return "$($ViServer.SessionId)" }
+    return $null
+}
+
+# Runs in the worker runspace: join the engine's vCenter session, then run the unchanged handler.
+$BackgroundAnalysisWrapper = @'
+param($HandlerCode, $Body, $Response, $Server, $Secret)
+$ErrorActionPreference = 'Stop'
+$WarningPreference = 'SilentlyContinue'
+try {
+    if (-not (Get-Module VMware.VimAutomation.Core)) {
+        Import-Module VMware.VimAutomation.Core -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null
+        Set-PowerCLIConfiguration -Scope Session -DefaultVIServerMode Multiple -InvalidCertificateAction Ignore -ParticipateInCEIP $false -WebOperationTimeoutSeconds 1800 -Confirm:$false | Out-Null
+    }
+    $current = @($global:DefaultVIServers) | Where-Object { $_ -and $_.Name -eq $Server -and $_.IsConnected } | Select-Object -First 1
+    if ($null -eq $current -or (Get-VIServerSecret $current) -ne $Secret) {
+        [void](Connect-VIServer -Server $Server -Session $Secret -WarningAction SilentlyContinue -ErrorAction Stop)
+    }
+} catch {
+    Write-DebugLog "[analyze] Background worker could not join the vCenter session of '$Server': $(Get-FullExceptionText $_)"
+    Send-JsonResponse -Response $Response -Object @{ error = "The analysis worker could not reuse the vCenter session of '$Server' ($(Get-FullExceptionText $_)). Reconnect on Step 1 and try again." }
+    return
+}
+& ([scriptblock]::Create($HandlerCode)) $Body $Response
+'@
+
+function Initialize-AnalyzePool {
+    if ($null -ne $global:AnalyzePool) { return }
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    # Every function of this script (not those of modules: PowerCLI is imported per worker).
+    foreach ($fn in (Get-ChildItem function: | Where-Object { -not $_.ModuleName })) {
+        $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fn.Name, $fn.Definition)))
+    }
+    # The script's settings (paths, MTAT_* switches, the log lock...), as they are now. Automatic
+    # variables are left to the worker's own, and so are the objects that belong to this thread.
+    $probe = [powershell]::Create()
+    try { $automatic = @($probe.AddScript('Get-Variable | ForEach-Object Name').Invoke()) } finally { $probe.Dispose() }
+    $skip = @('DefaultVIServer', 'DefaultVIServers', 'listener', 'context', 'contextAsync', 'req', 'res', 'body', 'payload',
+              'AnalyzePool', 'BackgroundAnalyses', 'UiSessions', 'LoginFailures', 'iss', 'probe', 'automatic', 'skip', 'seen', 'fn', 'v')
+    $seen = @{}
+    foreach ($v in @(Get-Variable -Scope Script) + @(Get-Variable -Scope Global)) {
+        if ($seen.ContainsKey($v.Name) -or $automatic -contains $v.Name -or $skip -contains $v.Name) { continue }
+        if ($v.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) { continue }
+        $seen[$v.Name] = $true
+        $iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($v.Name, $v.Value, $null)))
+    }
+    # Passing $Host keeps Write-Host (the terminal log lines) on the engine's own console.
+    $pool = [runspacefactory]::CreateRunspacePool(1, $global:AnalyzeWorkers, $iss, $Host)
+    $pool.Open()
+    $global:AnalyzePool = $pool
+    Write-DebugLog "[+] Background analysis pool ready ($($global:AnalyzeWorkers) worker(s), MTAT_ASYNC_ANALYZE=1)."
+}
+
+function Start-BackgroundAnalysis([scriptblock]$Handler, [string]$Body, $Response, [string]$Server, [string]$Secret) {
+    Initialize-AnalyzePool
+    $ps = [powershell]::Create()
+    $ps.RunspacePool = $global:AnalyzePool
+    [void]$ps.AddScript($BackgroundAnalysisWrapper).AddArgument($Handler.ToString()).AddArgument($Body).AddArgument($Response).AddArgument($Server).AddArgument($Secret)
+    $handle = $ps.BeginInvoke()
+    $global:BackgroundAnalyses.Add(@{ PS = $ps; Handle = $handle; Response = $Response; Started = (Get-Date); Server = $Server })
+    Write-DebugLog "[analyze] Handed to a background worker ($($global:BackgroundAnalyses.Count) running or queued)."
+}
+
+# Called from the request loop: collects finished workers. A worker answers its own request; this
+# only logs what escaped it and makes sure no response is left open.
+function Update-BackgroundAnalyses {
+    if ($global:BackgroundAnalyses.Count -eq 0) { return }
+    # This runs inside the wait for the next connection: anything thrown here would be taken for a
+    # listener error, so nothing may escape. ToArray(), not @(): wrapping a generic List in @() makes
+    # PowerShell's binder fail with "Argument types do not match".
+    try { $finished = $global:BackgroundAnalyses.ToArray() | Where-Object { $_.Handle.IsCompleted } }
+    catch { Write-DebugLog "[analyze] Could not check the background workers: $(Get-FullExceptionText $_)"; return }
+    foreach ($job in $finished) {
+        try {
+            [void]$job.PS.EndInvoke($job.Handle)
+            foreach ($err in $job.PS.Streams.Error) { Write-DebugLog "[analyze] Background worker error: $(Get-FullExceptionText $err)" }
+        } catch {
+            Write-DebugLog "[analyze] Background worker failed: $(Get-FullExceptionText $_)"
+            Send-JsonResponse -Response $job.Response -Object @{ error = (Add-KnownIssueHints (Get-FullExceptionText $_)) }
+        } finally {
+            try { $job.PS.Dispose() } catch {}
+            [void]$global:BackgroundAnalyses.Remove($job)
+        }
+        Write-DebugLog "[analyze] Background analysis finished after $([math]::Round(((Get-Date) - $job.Started).TotalSeconds, 1)) s."
+    }
+}
+
 $url = "http://127.0.0.1:$targetPort/"
 $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add("http://$($bindHost):$targetPort/")
+if ($global:ReceiverPort -gt 0) {
+    if ($global:ReceiverPort -eq $targetPort) {
+        Write-DebugLog "[-] CRITICAL: MTAT_RECEIVER_PORT must differ from the UI port $targetPort."
+        exit 1
+    }
+    $listener.Prefixes.Add("http://$($bindHost):$($global:ReceiverPort)/")
+}
 
 try {
     $listener.Start()
     Write-DebugLog "[+] HTTP daemon bound to network port $targetPort successfully."
+    if ($global:AuthEnabled) {
+        $uiUserCount = (Get-UiUsers).Count
+        if ($uiUserCount -eq 0) {
+            Write-DebugLog "[!] WARNING: MTAT_AUTH=1 but $($global:UiUsersFile) has no users -- nobody can sign in. Create one with new-ui-user.ps1."
+        } else {
+            Write-DebugLog "[+] UI sign-in required (MTAT_AUTH=1): $uiUserCount user(s) in $($global:UiUsersFile)."
+        }
+    }
 } catch {
     Write-DebugLog "[-] CRITICAL: Port $targetPort bind failed. $(Get-FullExceptionText $_)"
     exit 1
@@ -470,6 +1075,10 @@ Write-Terminal "===========================================================" "Cy
 Write-Terminal "[*] Engine is LIVE and ready!" "Green"
 if ($global:Headless) {
     Write-Terminal "[*] Headless mode: listening on port $targetPort (bind host '$bindHost'). Browse to the published port, e.g. http://localhost:$targetPort/" "Green"
+    if ($global:ReceiverPort -gt 0) { Write-Terminal "[*] Receiver mode: package uploads accepted on port $($global:ReceiverPort) (tokens: $($global:UploadTokensFile))." "Green" }
+    if ($global:ClientMode) { Write-Terminal "[*] Client mode: the Data Transfer tab can send collected data to an MTAT server." "Green" }
+    if ($global:SaveResults) { Write-Terminal "[*] Saved analyses: every completed analysis is kept in $($global:InboxDir)." "Green" }
+    if ($global:AsyncAnalyze) { Write-Terminal "[*] Non-blocking analysis: up to $($global:AnalyzeWorkers) analyses run in the background while the engine keeps answering." "Green" }
     Write-Terminal "===========================================================" "Cyan"
 } else {
     Write-Terminal "[*] Launching MTAT interface in your default web browser..." "Green"
@@ -846,9 +1455,11 @@ $htmlContent = @'
             <button class="tab-header-btn" id="btn-tab-baseline" role="tab" aria-selected="false" aria-controls="tab-baseline" onclick="switchTab('tab-baseline', this)" style="display:none;">2. Baseline Assessment</button>
             <button class="tab-header-btn" id="btn-tab-simulator" role="tab" aria-selected="false" aria-controls="tab-simulator" onclick="switchTab('tab-simulator', this)" style="display:none;">3. Sizing &amp; Savings</button>
             <button class="tab-header-btn" id="btn-tab-checklist" role="tab" aria-selected="false" aria-controls="tab-checklist" onclick="switchTab('tab-checklist', this)" style="display:none;">4. Brownfield Checklist</button>
+            <button class="tab-header-btn" id="btn-tab-transfer" role="tab" aria-selected="false" aria-controls="tab-transfer" onclick="switchTab('tab-transfer', this)" style="display:none;">5. Data Transfer</button>
         </div>
         <button class="btn btn-sm theme-toggle-btn" id="themeToggleBtn" onclick="toggleTheme()" style="margin-bottom: 6px; margin-left: 15px; height: 28px; width: auto; padding: 0 15px;" title="Toggle light/dark appearance">&#9789; <span id="themeToggleLabel">Dark Mode</span></button>
         <button class="btn btn-sm" onclick="downloadDebugLog()" style="margin-bottom: 6px; margin-left: 15px; height: 28px; width: auto; padding: 0 15px; background-color:#5a6268;" title="Download this session's debug log -- useful if data looks incomplete or wrong">Download Debug Log</button>
+        <button class="btn btn-sm" id="signOutBtn" onclick="signOutUi()" style="display:none; margin-bottom: 6px; margin-left: 15px; height: 28px; width: auto; padding: 0 15px; background-color:#5a6268;">Sign Out</button>
         <button class="btn btn-sm btn-danger" onclick="shutdownServer()" style="margin-bottom: 6px; margin-left: 15px; height: 28px; width: auto; padding: 0 15px;">Exit Engine</button>
     </div>
     
@@ -1053,6 +1664,82 @@ $htmlContent = @'
             <div style="font-size:11px; color:var(--text-muted); margin-top:8px; font-style:italic;">Automatic rules read the analysis on screen. Manual rules are set by the engineer: MTAT does not collect that data. Manual outcomes are kept in this browser only.</div>
         </div>
     </div>
+    <div id="tab-transfer" class="tab-content" role="tabpanel" aria-labelledby="btn-tab-transfer">
+        <div class="section-block" id="transferClientPanel" style="display:none;">
+            <div class="panel-title">Send Collected Data to an MTAT Server</div>
+            <div class="info-panel-box" style="margin-bottom:15px;">&#9432; Packages everything collected in this session (live analyses and imports listed in the Range Comparison Matrix, plus RVTools exports added below) for an MTAT server. vCenter credentials never enter a package. With pseudonymized names, vCenter, cluster, host and VM names are replaced before the package leaves this engine; the name map stays here.</div>
+            <div class="control-grid" style="grid-template-columns: 1fr 1fr 1fr; margin-bottom:15px;">
+                <div class="input-group">
+                    <label for="transferLabel">Collection Label (optional, sent as is)</label>
+                    <input type="text" id="transferLabel" value="" placeholder="e.g. Q1 assessment">
+                </div>
+                <div class="input-group">
+                    <label for="transferAnonKey">Pseudonym Key (optional)</label>
+                    <input type="password" id="transferAnonKey" value="" autocomplete="off" placeholder="same key = same pseudonyms over time">
+                </div>
+                <div class="input-group">
+                    <label>&nbsp;</label>
+                    <div class="checkbox-row"><input type="checkbox" id="transferAnonymize" checked><label for="transferAnonymize" style="cursor:pointer;">Pseudonymize names</label></div>
+                </div>
+            </div>
+            <div class="control-grid" style="grid-template-columns: 1fr 1fr; margin-bottom:15px;">
+                <div class="input-group">
+                    <label for="transferUrl">MTAT Server URL</label>
+                    <input type="text" id="transferUrl" value="" placeholder="https://mtat.example.com:8610">
+                </div>
+                <div class="input-group">
+                    <label for="transferToken">Upload Token</label>
+                    <input type="password" id="transferToken" value="" autocomplete="off">
+                </div>
+            </div>
+            <div style="display:flex; gap:15px; flex-wrap:wrap; margin-bottom:15px;">
+                <button class="btn" style="width:auto; padding:0 20px;" onclick="previewTransferPackage()">Preview Package</button>
+                <button class="btn" style="width:auto; padding:0 20px; background-color:#5a6268;" onclick="downloadTransferPackage()">Save Package File (offline)</button>
+                <button class="btn" style="width:auto; padding:0 20px; background-color:#5a6268;" onclick="downloadTransferNameMap()">Save Name Map</button>
+                <button class="btn btn-green" id="transferSendBtn" style="width:auto; padding:0 20px;" onclick="sendTransferPackage()">Send to Server</button>
+            </div>
+            <div id="transferStatus" style="font-size:13px; font-weight:bold; margin-bottom:15px; display:none;" role="status" aria-live="polite"></div>
+            <pre id="transferPreview" style="display:none; max-height:320px; overflow:auto; font-size:11px; background:var(--surface-hover); padding:10px; border-radius:4px;"></pre>
+            <div class="panel-title" style="margin-top:20px; color:var(--text-secondary);">Add an RVTools Export (no vCenter access needed)</div>
+            <div class="control-grid" style="grid-template-columns: 1fr 1fr 1fr; margin-bottom:15px;">
+                <div class="input-group">
+                    <label for="transferRvCluster">Cluster Label</label>
+                    <input type="text" id="transferRvCluster" value="RVTools">
+                </div>
+                <div class="input-group">
+                    <label for="transferRvHost">vHost CSV (required)</label>
+                    <input type="file" id="transferRvHost" accept=".csv">
+                </div>
+                <div class="input-group">
+                    <label for="transferRvVm">vMemory or vInfo CSV (optional)</label>
+                    <input type="file" id="transferRvVm" accept=".csv">
+                </div>
+            </div>
+            <button class="btn" style="width:auto; padding:0 20px;" onclick="addRvtoolsToTransfer()">Add to Package</button>
+        </div>
+        <div class="section-block" id="transferInboxPanel" style="display:none;">
+            <div class="action-container">
+                <div class="grid-title">Received Packages and Saved Analyses</div>
+                <button class="btn btn-sm" onclick="refreshInbox()">Refresh</button>
+            </div>
+            <div class="info-panel-box" style="margin-bottom:15px;">&#9432; <span id="inboxSourcesNote">Packages stored from a package file below</span>. Load opens one in the Baseline and Sizing &amp; Savings tabs.</div>
+            <div class="table-scroll-box">
+                <table class="comp-table"><thead><tr><th>Customer</th><th>Received</th><th>Collected</th><th>Label</th><th>Clusters / Ranges</th><th>Hosts</th><th>VMs</th><th>Pseudonymized</th><th></th></tr></thead><tbody id="inboxBody"></tbody></table>
+            </div>
+            <div class="control-grid" style="grid-template-columns: 1fr 1fr auto; margin-top:15px; align-items:end;">
+                <div class="input-group">
+                    <label for="inboxFile">Package File (offline transfer)</label>
+                    <input type="file" id="inboxFile" accept=".json">
+                </div>
+                <div class="input-group">
+                    <label for="inboxFileCustomer">Customer Alias</label>
+                    <input type="text" id="inboxFileCustomer" value="" placeholder="e.g. customer-01">
+                </div>
+                <button class="btn" style="width:auto; padding:0 20px; height:38px;" onclick="storeAndLoadPackageFile()">Store and Load</button>
+            </div>
+        </div>
+    </div>
+
     <div id="tab-simulator" class="tab-content" role="tabpanel" aria-labelledby="btn-tab-simulator">
         <div class="info-panel-box" style="margin-bottom: 20px;">&#9432; <strong>Note:</strong> All figures are estimated projections based on your cluster's peak Active Memory usage (worst-case) alongside average CPU and Consumed Memory, plus user-entered pricing. They are intended for planning purposes only and do not represent a formal quote or guaranteed outcome.</div>
         <div class="control-grid" style="grid-template-columns: 1fr 1fr; gap:15px; align-items: flex-end; margin-bottom: 20px;">
@@ -1290,6 +1977,8 @@ $htmlContent = @'
     setInterval(function() {
         fetch('/api/heartbeat', { method: 'POST' })
         .then(function(response) {
+            // Signed out or session expired (MTAT_AUTH, #58): back to the sign-in page, not "engine lost".
+            if (response.status === 401 && typeof mtatFeatures === 'object' && mtatFeatures.auth) { location.href = '/login'; return; }
             if (response.ok) { missedBeats = 0; } 
             else { missedBeats++; }
             evaluateEngineHealth();
@@ -3728,6 +4417,405 @@ $htmlContent = @'
             btn.disabled = false; btn.innerText = "Process Import";
         });
     }
+    // ==========================================
+    // --- DATA TRANSFER (#61) ------------------
+    // ==========================================
+    // --- TRANSFER PACKAGE CORE (pure functions, unit-tested by tests/transfer.test.js) ---
+    var MTAT_PACKAGE_SCHEMA = "mtat-package/1";
+
+    // Plain-JS SHA-256 (UTF-8 input, hex output). crypto.subtle only exists in secure contexts, and
+    // a client engine opened as http://<hostname>:8600 is not one, so pseudonyms cannot rely on it.
+    function sha256Hex(text) {
+        var bytes = unescape(encodeURIComponent(String(text)));
+        var K = [], H = [], primes = [], n = 2;
+        while (primes.length < 64) {
+            var isPrime = true;
+            for (var d = 0; d < primes.length && primes[d] * primes[d] <= n; d++) { if (n % primes[d] === 0) { isPrime = false; break; } }
+            if (isPrime) primes.push(n);
+            n++;
+        }
+        for (var p = 0; p < 64; p++) {
+            if (p < 8) H[p] = (Math.pow(primes[p], 1 / 2) * 4294967296) | 0;
+            K[p] = (Math.pow(primes[p], 1 / 3) * 4294967296) | 0;
+        }
+        var len = bytes.length, words = [];
+        for (var i = 0; i < len; i++) words[i >> 2] |= bytes.charCodeAt(i) << (24 - (i % 4) * 8);
+        words[len >> 2] |= 0x80 << (24 - (len % 4) * 8);
+        var total = (((len + 8) >> 6) + 1) * 16;
+        for (i = 0; i < total; i++) words[i] = words[i] | 0;
+        words[total - 2] = Math.floor(len / 536870912);
+        words[total - 1] = (len * 8) | 0;
+        function ror(x, r) { return (x >>> r) | (x << (32 - r)); }
+        for (var j = 0; j < total; j += 16) {
+            var w = words.slice(j, j + 16);
+            var a = H[0], b = H[1], c = H[2], e4 = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+            for (var t = 0; t < 64; t++) {
+                if (t >= 16) {
+                    var x = w[t - 15], y = w[t - 2];
+                    w[t] = (w[t - 16] + (ror(x, 7) ^ ror(x, 18) ^ (x >>> 3)) + w[t - 7] + (ror(y, 17) ^ ror(y, 19) ^ (y >>> 10))) | 0;
+                }
+                var t1 = (h + (ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)) + ((e & f) ^ (~e & g)) + K[t] + w[t]) | 0;
+                var t2 = ((ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+                h = g; g = f; f = e; e = (e4 + t1) | 0; e4 = c; c = b; b = a; a = (t1 + t2) | 0;
+            }
+            H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + e4) | 0;
+            H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+        }
+        var hex = "";
+        for (var k = 0; k < 8; k++) hex += ("00000000" + (H[k] >>> 0).toString(16)).slice(-8);
+        return hex;
+    }
+
+    function randomHex(byteCount) {
+        var out = "";
+        var cryptoObj = (typeof crypto !== 'undefined' && crypto.getRandomValues) ? crypto : null;
+        var buf = new Uint8Array(byteCount);
+        if (cryptoObj) { cryptoObj.getRandomValues(buf); } else { for (var i = 0; i < byteCount; i++) buf[i] = Math.floor(Math.random() * 256); }
+        for (var j = 0; j < byteCount; j++) out += ("0" + buf[j].toString(16)).slice(-2);
+        return out;
+    }
+
+    // Cache keys are "<server>|<cluster>"; imports use a synthetic server part.
+    var TRANSFER_SYNTHETIC_SERVERS = { "Imported": true, "RVTools": true };
+
+    // Every identifying name in the collected data, by kind: vCenter servers, clusters, hosts, VMs.
+    function collectTransferNames(cache) {
+        var names = { vcenter: {}, cluster: {}, host: {}, vm: {} };
+        function add(kind, v) { if (typeof v === 'string' && v.trim() !== '') names[kind][v] = true; }
+        for (var key in cache) {
+            if (!cache.hasOwnProperty(key)) continue;
+            var parts = key.split('|');
+            if (!TRANSFER_SYNTHETIC_SERVERS[parts[0]]) add('vcenter', parts[0]);
+            add('cluster', parts.slice(1).join('|'));
+            var ranges = cache[key].ranges || {};
+            for (var r in ranges) {
+                if (!ranges.hasOwnProperty(r)) continue;
+                var hosts = ranges[r].hosts || [], vms = ranges[r].vms || [];
+                if (!Array.isArray(hosts)) hosts = [hosts];
+                if (!Array.isArray(vms)) vms = [vms];
+                for (var i = 0; i < hosts.length; i++) { if (hosts[i]) { add('host', hosts[i].HostName); add('cluster', hosts[i].Cluster); } }
+                for (var j = 0; j < vms.length; j++) { if (vms[j]) { add('vm', vms[j].VMName); add('host', vms[j].Host); } }
+            }
+        }
+        return names;
+    }
+
+    // Replaces every known name wherever it appears inside a string (failed-entity lists, notes),
+    // but only as a whole token: a cluster called "A" must not turn "Active" into "cl-...ctive".
+    function makeNameReplacer(mapping) {
+        var list = Object.keys(mapping).sort(function(x, y) { return y.length - x.length; });
+        if (list.length === 0) return function(s) { return s; };
+        var escaped = list.map(function(nm) { return nm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); });
+        var re = new RegExp('(^|[^A-Za-z0-9_.-])(' + escaped.join('|') + ')(?=$|[^A-Za-z0-9_.-])', 'g');
+        return function(s) {
+            if (typeof s !== 'string') return s;
+            if (mapping.hasOwnProperty(s)) return mapping[s];
+            // Two passes: adjacent names share a separator, which the first pass consumes.
+            var once = s.replace(re, function(m, pre, nm) { return pre + mapping[nm]; });
+            return once.replace(re, function(m, pre, nm) { return pre + mapping[nm]; });
+        };
+    }
+
+    function deepMapStrings(value, fn) {
+        if (typeof value === 'string') return fn(value);
+        if (Array.isArray(value)) return value.map(function(v) { return deepMapStrings(v, fn); });
+        if (value && typeof value === 'object') {
+            var out = {};
+            for (var k in value) { if (value.hasOwnProperty(k)) out[fn(k)] = deepMapStrings(value[k], fn); }
+            return out;
+        }
+        return value;
+    }
+
+    // Builds the package sent to (or saved for) an MTAT server from clusterSessionCache.
+    // opts: { label, anonymize, key, toolVersion, now, packageId }. With anonymize, names become
+    // "<kind>-<10 hex>" pseudonyms keyed by opts.key: the same key gives the same pseudonyms on
+    // every collection (so the server can compare them over time), a random key (default) makes
+    // packages unlinkable. The key and the name map never enter the package.
+    function buildTransferPackage(cache, opts) {
+        opts = opts || {};
+        var anonymize = !!opts.anonymize;
+        var key = (opts.key && String(opts.key)) || randomHex(16);
+        var prefixes = { vcenter: 'vc', cluster: 'cl', host: 'host', vm: 'vm' };
+        var mapping = {}, nameMap = [];
+        if (anonymize) {
+            var names = collectTransferNames(cache);
+            ['vcenter', 'cluster', 'host', 'vm'].forEach(function(kind) {
+                Object.keys(names[kind]).sort().forEach(function(nm) {
+                    if (mapping.hasOwnProperty(nm)) return;   // same string used for two kinds: first kind wins
+                    var pseudo = prefixes[kind] + '-' + sha256Hex(key + '\u0000' + kind + '\u0000' + nm).slice(0, 10);
+                    mapping[nm] = pseudo;
+                    nameMap.push({ kind: kind, name: nm, pseudonym: pseudo });
+                });
+            });
+        }
+        var replace = anonymize ? makeNameReplacer(mapping) : function(s) { return s; };
+        var clusters = [], summary = { clusters: 0, ranges: 0, hosts: 0, vms: 0 };
+        for (var ck in cache) {
+            if (!cache.hasOwnProperty(ck)) continue;
+            var parts = ck.split('|');
+            var server = parts[0], clusterName = parts.slice(1).join('|');
+            var ranges = JSON.parse(JSON.stringify(cache[ck].ranges || {}));
+            var rangeNames = Object.keys(ranges);
+            if (rangeNames.length === 0) continue;
+            var outRanges = deepMapStrings(ranges, replace);
+            for (var rn in outRanges) {
+                if (!outRanges.hasOwnProperty(rn)) continue;
+                summary.ranges++;
+                var hs = outRanges[rn].hosts || [], vs = outRanges[rn].vms || [];
+                summary.hosts += Array.isArray(hs) ? hs.length : 1;
+                summary.vms += Array.isArray(vs) ? vs.length : 1;
+            }
+            clusters.push({
+                server: TRANSFER_SYNTHETIC_SERVERS[server] ? server : replace(server),
+                cluster: replace(clusterName),
+                sourceType: TRANSFER_SYNTHETIC_SERVERS[server] ? server.toLowerCase() : 'vcenter',
+                lastRange: replace(cache[ck].lastRange || ''),
+                ranges: outRanges
+            });
+            summary.clusters++;
+        }
+        var pkg = {
+            schema: MTAT_PACKAGE_SCHEMA,
+            packageId: opts.packageId || randomHex(16),
+            createdAt: (opts.now || new Date()).toISOString(),
+            tool: { name: "MTAT", version: opts.toolVersion || "3.1" },
+            label: String(opts.label || '').slice(0, 200),
+            anonymized: anonymize,
+            pseudonymStable: anonymize && !!opts.key,
+            summary: summary,
+            clusters: clusters
+        };
+        return { pkg: pkg, nameMap: nameMap };
+    }
+
+    // Inverse direction (server side): turns a received package back into clusterSessionCache
+    // entries, keyed "<customer>/<server>|<cluster>" so packages from different customers (or a
+    // package and a live session) can never collide on a cluster name.
+    function packageToCacheEntries(pkg, customer) {
+        var out = {};
+        var clusters = (pkg && pkg.clusters) || [];
+        for (var i = 0; i < clusters.length; i++) {
+            var c = clusters[i];
+            if (!c || !c.ranges) continue;
+            var key = (customer ? customer + '/' : '') + (c.server || 'Imported') + '|' + (c.cluster || ('cluster-' + (i + 1)));
+            var rangeNames = Object.keys(c.ranges);
+            if (rangeNames.length === 0) continue;
+            out[key] = { lastRange: (c.lastRange && c.ranges[c.lastRange]) ? c.lastRange : rangeNames[0], ranges: c.ranges };
+        }
+        return out;
+    }
+    // --- END TRANSFER PACKAGE CORE ---
+
+    var mtatFeatures = ##MTAT_FEATURES_JSON##;
+    var lastTransferBuild = null;
+
+    function initDataTransferTab() {
+        if (mtatFeatures && mtatFeatures.auth) document.getElementById('signOutBtn').style.display = 'inline-block';
+        if (!mtatFeatures || (!mtatFeatures.client && !mtatFeatures.receiver && !mtatFeatures.saveResults)) return;
+        document.getElementById('btn-tab-transfer').style.display = 'block';
+        if (mtatFeatures.client) {
+            document.getElementById('transferClientPanel').style.display = 'block';
+            if (mtatFeatures.uploadUrl) document.getElementById('transferUrl').value = mtatFeatures.uploadUrl;
+        }
+        if (mtatFeatures.receiver || mtatFeatures.saveResults) {
+            var sources = [];
+            if (mtatFeatures.receiver) sources.push("packages uploaded by MTAT collection clients on receiver port " + mtatFeatures.receiverPort);
+            if (mtatFeatures.saveResults) sources.push("every analysis run here (customer \"saved\")");
+            sources.push("package files stored below");
+            var note = sources.join(", ");
+            document.getElementById('inboxSourcesNote').innerText = note.charAt(0).toUpperCase() + note.slice(1);
+            document.getElementById('transferInboxPanel').style.display = 'block';
+            refreshInbox();
+        }
+    }
+
+    function signOutUi() {
+        fetch('/api/logout', { method: 'POST' }).then(function() { location.href = '/login'; }, function() { location.href = '/login'; });
+    }
+
+    function transferStatus(msg, kind) {
+        var el = document.getElementById('transferStatus');
+        el.style.display = 'block';
+        el.style.color = kind === 'error' ? 'var(--text-danger-strong)' : (kind === 'warn' ? 'var(--text-warning-soft)' : 'var(--text-success)');
+        el.innerText = msg;
+    }
+
+    function currentTransferOptions() {
+        return {
+            label: document.getElementById('transferLabel').value.trim(),
+            anonymize: document.getElementById('transferAnonymize').checked,
+            key: document.getElementById('transferAnonKey').value
+        };
+    }
+
+    // Rebuilt whenever the options or the collected data changed since the last build, so the name
+    // map always matches the package that was actually previewed, saved or sent.
+    function getTransferBuild() {
+        var opts = currentTransferOptions();
+        var signature = JSON.stringify([opts.label, opts.anonymize, opts.key, JSON.stringify(clusterSessionCache)]);
+        if (lastTransferBuild && lastTransferBuild.signature === signature) return lastTransferBuild;
+        if (Object.keys(clusterSessionCache).length === 0) {
+            transferStatus("Nothing collected yet: analyze a cluster (Baseline tab) or add an RVTools export below first.", 'warn');
+            return null;
+        }
+        var built = buildTransferPackage(clusterSessionCache, opts);
+        built.signature = signature;
+        lastTransferBuild = built;
+        return built;
+    }
+
+    function previewTransferPackage() {
+        var b = getTransferBuild(); if (!b) return;
+        var s = b.pkg.summary;
+        var text = JSON.stringify(b.pkg, null, 2);
+        var pre = document.getElementById('transferPreview');
+        pre.style.display = 'block';
+        pre.textContent = text.length > 20000 ? text.slice(0, 20000) + "\n... (" + (text.length - 20000) + " more characters)" : text;
+        transferStatus("Package " + b.pkg.packageId.slice(0, 8) + ": " + s.clusters + " cluster(s), " + s.ranges + " range(s), " + s.hosts + " host(s), " + s.vms + " VM(s)" + (b.pkg.anonymized ? ", names pseudonymized (" + b.nameMap.length + " mapped)." : ", REAL NAMES included."), b.pkg.anonymized ? 'ok' : 'warn');
+    }
+
+    function downloadTransferPackage() {
+        var b = getTransferBuild(); if (!b) return;
+        downloadBlobTrigger(JSON.stringify(b.pkg), "MTAT_package_" + b.pkg.createdAt.slice(0, 10) + "_" + b.pkg.packageId.slice(0, 8) + ".json");
+        transferStatus("Package file saved. Bring it to the MTAT server and load it from its Data Transfer tab.", 'ok');
+    }
+
+    function downloadTransferNameMap() {
+        var b = getTransferBuild(); if (!b) return;
+        if (!b.pkg.anonymized) { transferStatus("Names are not pseudonymized, so there is no name map.", 'warn'); return; }
+        var rows = ["Kind,Name,Pseudonym"];
+        for (var i = 0; i < b.nameMap.length; i++) { var m = b.nameMap[i]; rows.push([m.kind, m.name, m.pseudonym].map(csvField).join(",")); }
+        downloadBlobTrigger(rows.join("\n"), "MTAT_name_map_" + b.pkg.packageId.slice(0, 8) + ".csv");
+        transferStatus("Name map saved. It holds the real names: keep it on this side, it is never sent.", 'warn');
+    }
+
+    function sendTransferPackage() {
+        var b = getTransferBuild(); if (!b) return;
+        var url = document.getElementById('transferUrl').value.trim();
+        var token = document.getElementById('transferToken').value.trim();
+        if (!url) { showToast("Enter the MTAT server URL.", 'warn'); return; }
+        if (!token) { showToast("Enter the upload token given by the MTAT server administrator.", 'warn'); return; }
+        if (!b.pkg.anonymized && !confirm("Names are NOT pseudonymized: real vCenter, cluster, host and VM names will be sent. Continue?")) return;
+        var btn = document.getElementById('transferSendBtn');
+        btn.disabled = true; btn.innerText = "Sending...";
+        fetch('/api/package/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-MTAT-Upload-Url': url, 'Authorization': 'Bearer ' + token },
+            body: JSON.stringify(b.pkg)
+        }).then(function(r) { return r.json().catch(function() { return { error: "HTTP " + r.status }; }); })
+        .then(function(data) {
+            btn.disabled = false; btn.innerText = "Send to Server";
+            if (data.error) { transferStatus("[ X ] " + data.error, 'error'); return; }
+            transferStatus("[ OK ] Sent to " + data.server + ": stored as " + data.id + " for customer \"" + data.customer + "\".", 'ok');
+        }).catch(function(err) {
+            btn.disabled = false; btn.innerText = "Send to Server";
+            transferStatus("[ X ] The local engine did not answer: " + err.message, 'error');
+        });
+    }
+
+    // RVTools without any vCenter connection: the export is parsed here (same parser as the
+    // Baseline import) and only the parsed figures enter the package, never the raw files, which
+    // carry far more than MTAT needs (IPs, annotations, datastores...).
+    function addRvtoolsToTransfer() {
+        var hostFile = document.getElementById('transferRvHost').files[0];
+        var vmFile = document.getElementById('transferRvVm').files[0];
+        var clusterLabel = document.getElementById('transferRvCluster').value.trim() || "RVTools";
+        if (!hostFile) { showToast("Please choose an RVTools vHost CSV file.", 'warn'); return; }
+        Promise.all([readFileAsText(hostFile), vmFile ? readFileAsText(vmFile) : Promise.resolve("")]).then(function(texts) {
+            var parsed = parseRvtoolsImport(texts[0], texts[1]);
+            if (!parsed.hosts || parsed.hosts.length === 0) throw new Error("No host rows could be parsed from the vHost file.");
+            var key = "RVTools|" + clusterLabel;
+            if (!clusterSessionCache[key]) clusterSessionCache[key] = { lastRange: "", ranges: {} };
+            var rangeName = "RVTools snapshot " + new Date().toISOString().slice(0, 10);
+            clusterSessionCache[key].lastRange = rangeName;
+            clusterSessionCache[key].ranges[rangeName] = parsed;
+            transferStatus("[ OK ] RVTools export added as \"" + clusterLabel + "\": " + parsed.hosts.length + " host(s), " + (parsed.vms || []).length + " VM(s)." + (parsed.warnings && parsed.warnings.length ? " Notes: " + parsed.warnings.join("; ") : ""), 'ok');
+        }).catch(function(err) { transferStatus("[ X ] RVTools import failed: " + err.message, 'error'); });
+    }
+
+    function refreshInbox() {
+        fetch('/api/inbox').then(function(r) { return r.json(); }).then(function(data) {
+            var body = document.getElementById('inboxBody');
+            var items = data.items || [];
+            if (!Array.isArray(items)) items = [items];
+            if (data.error) { body.innerHTML = "<tr><td colspan='9'>" + escapeHtml(data.error) + "</td></tr>"; return; }
+            if (items.length === 0) { body.innerHTML = "<tr><td colspan='9' style='font-style:italic;'>No packages received yet.</td></tr>"; return; }
+            var html = "";
+            for (var i = 0; i < items.length; i++) {
+                var it = items[i];
+                html += "<tr><td>" + escapeHtml(it.customer) + "</td><td>" + escapeHtml(formatTransferDate(it.receivedAt)) + " (" + escapeHtml(it.via) + ")</td><td>" + escapeHtml(formatTransferDate(it.createdAt)) + "</td><td>" + escapeHtml(it.label || "") + "</td>" +
+                    "<td>" + it.clusters + " / " + it.ranges + "</td><td>" + it.hosts + "</td><td>" + it.vms + "</td><td>" + (it.anonymized ? "Yes" : "<b>No</b>") + "</td>" +
+                    "<td><button class='btn btn-sm' onclick=\"loadInboxPackage('" + escapeHtml(it.customer) + "','" + escapeHtml(it.id) + "')\">Load</button></td></tr>";
+            }
+            body.innerHTML = html;
+        }).catch(function(err) { showToast("Could not read the inbox: " + err.message, 'error'); });
+    }
+
+    function formatTransferDate(iso) {
+        var d = new Date(iso);
+        return isNaN(d.getTime()) ? String(iso || "") : d.toLocaleString();
+    }
+
+    function loadInboxPackage(customer, id) {
+        fetch('/api/inbox/package?customer=' + encodeURIComponent(customer) + '&id=' + encodeURIComponent(id))
+        .then(function(r) { return r.json(); })
+        .then(function(pkg) {
+            if (pkg.error) throw new Error(pkg.error);
+            showTransferPackage(pkg, customer);
+        }).catch(function(err) { showToast("Could not load the package: " + err.message, 'error'); });
+    }
+
+    function storeAndLoadPackageFile() {
+        var file = document.getElementById('inboxFile').files[0];
+        var customer = document.getElementById('inboxFileCustomer').value.trim();
+        if (!file) { showToast("Choose a package file (MTAT_package_*.json).", 'warn'); return; }
+        if (!customer) { showToast("Enter the customer alias to file it under.", 'warn'); return; }
+        readFileAsText(file).then(function(text) {
+            return fetch('/api/inbox/import?customer=' + encodeURIComponent(customer), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text })
+                .then(function(r) { return r.json(); })
+                .then(function(data) {
+                    if (data.error) throw new Error(data.error);
+                    refreshInbox();
+                    showTransferPackage(JSON.parse(text), data.customer);
+                });
+        }).catch(function(err) { showToast("Package file rejected: " + err.message, 'error'); });
+    }
+
+    // Opens a received package in the Baseline / Sizing views, the same way the history import does.
+    function showTransferPackage(pkg, customer) {
+        var entries = packageToCacheEntries(pkg, customer);
+        var keys = Object.keys(entries);
+        if (keys.length === 0) { showToast("The package holds no cluster data.", 'warn'); return; }
+        // The Sizing tab only lists live-session clusters: add the received ones so they can be simulated.
+        var simSelect = document.getElementById('simClusterSelect');
+        for (var i = 0; i < keys.length; i++) {
+            clusterSessionCache[keys[i]] = entries[keys[i]];
+            var exists = Array.prototype.some.call(simSelect.options, function(o) { return o.value === keys[i]; });
+            if (!exists) {
+                var opt = document.createElement('option');
+                opt.value = keys[i]; opt.text = keys[i].replace('|', ' / ');
+                simSelect.appendChild(opt);
+            }
+        }
+        simSelect.disabled = false;
+        document.getElementById('content-baseline').style.display = 'block';
+        document.getElementById('lockout-baseline').style.display = 'none';
+        document.getElementById('btn-tab-baseline').style.display = 'block';
+        document.getElementById('btn-tab-simulator').style.display = 'block';
+        document.getElementById('content-simulator').style.display = 'block';
+        document.getElementById('metricsDisplayCard').style.display = 'block';
+        document.getElementById('comparisonContainer').style.display = 'block';
+        document.getElementById('hostContainerPanel').style.display = 'block';
+        document.getElementById('vmContainerPanel').style.display = 'block';
+        document.getElementById('btnExportAll').style.display = 'block';
+        rebuildGroupedMatrix();
+        loadClusterFromCache(keys[0]);
+        switchTab('tab-baseline', document.getElementById('btn-tab-baseline'));
+        showToast("Loaded " + keys.length + " cluster(s) from customer \"" + customer + "\". Click a cluster in the Range Comparison Matrix to switch between them.", 'info');
+    }
+
+    initDataTransferTab();
 </script>
 </body>
 </html>
@@ -3736,7 +4824,14 @@ $htmlContent = @'
 # ==========================================
 # --- WEB ROUTING PROCESSING ENGINE -------
 # ==========================================
-$finalHtml = $htmlContent.Replace("##LOGO_HTML_PLACEHOLDER##", $LogoHtmlInjection)
+# Which optional Data Transfer features (#61) the UI shows. "<" is escaped so no value can close
+# the <script> block it is injected into.
+$featuresJson = (ConvertTo-Json -Compress -InputObject @{
+    client = $global:ClientMode; receiver = ($global:ReceiverPort -gt 0); receiverPort = $global:ReceiverPort
+    auth = $global:AuthEnabled; saveResults = $global:SaveResults
+    uploadUrl = "$env:MTAT_UPLOAD_URL"
+}).Replace('<', '\u003c')
+$finalHtml = $htmlContent.Replace("##LOGO_HTML_PLACEHOLDER##", $LogoHtmlInjection).Replace("##MTAT_FEATURES_JSON##", $featuresJson)
 
 $lastHeartbeat = Get-Date
 $uiConnected = $false
@@ -3754,6 +4849,7 @@ while ($listener.IsListening) {
         while (-not $contextAsync.IsCompleted) {
             Start-Sleep -Milliseconds 200
             Update-VersionCheckJobStatus
+            Update-BackgroundAnalyses
             $secondsSincePulse = ((Get-Date) - $lastHeartbeat).TotalSeconds
 
             # In headless/container mode the engine is a long-running service shared by whoever
@@ -3817,7 +4913,14 @@ while ($listener.IsListening) {
             $originAuthority = try { ([Uri]$originHeader).Authority.ToLower() } catch { "" }
         }
         $guardReason = $null
-        if ($hostHeaderName -notin $global:AllowedHosts) {
+        # The receiver port (#61) is meant to be published under whatever public name the server
+        # has, and every request there needs an upload token, so the Host allowlist (a DNS-rebinding
+        # defense for the token-less UI) does not apply to it. No browser has any business there.
+        $onReceiverPort = ($global:ReceiverPort -gt 0 -and $req.LocalEndPoint.Port -eq $global:ReceiverPort)
+        if ($onReceiverPort) {
+            if ($originHeader) { $guardReason = "browser request (Origin '$originHeader') on the receiver port rejected" }
+        }
+        elseif ($hostHeaderName -notin $global:AllowedHosts) {
             $guardReason = "Host header '$($req.Headers['Host'])' is not allowed (set MTAT_ALLOWED_HOSTS to add it)"
         }
         elseif ($req.HttpMethod -ne "GET" -and $originHeader -and ((-not $originAuthority) -or $originAuthority -ne $hostAuthority)) {
@@ -3830,6 +4933,28 @@ while ($listener.IsListening) {
             $res.ContentLength64 = 0
             $res.Close()
             continue
+        }
+
+        if ($onReceiverPort) {
+            if ($req.HttpMethod -eq "GET" -and $rawPath -eq "api/ping") { $res.StatusCode = 200; $res.Close() }
+            elseif ($req.HttpMethod -eq "POST" -and $rawPath -eq "api/upload") { Invoke-PackageUpload -Request $req -Response $res }
+            else { $res.StatusCode = 404; $res.ContentLength64 = 0; $res.Close() }
+            continue
+        }
+
+        # Sign-in gate (#58): with MTAT_AUTH=1 only the healthcheck ping and the sign-in page/API
+        # are reachable without a session. API calls get 401 (the UI then goes to /login), pages
+        # get a redirect.
+        if ($global:AuthEnabled) {
+            $isPublicRoute = ($req.HttpMethod -eq "GET" -and $rawPath -in @("api/ping", "login")) -or ($req.HttpMethod -eq "POST" -and $rawPath -eq "api/login")
+            if (-not $isPublicRoute -and -not (Get-UiSessionUser $req)) {
+                if ($rawPath.StartsWith("api/")) {
+                    Send-JsonResponse -Response $res -Object @{ error = "Not signed in, or the session expired."; login = "/login" } -StatusCode 401
+                } else {
+                    $res.StatusCode = 302; $res.RedirectLocation = "/login"; $res.ContentLength64 = 0; $res.Close()
+                }
+                continue
+            }
         }
         
         if ($req.HttpMethod -eq "GET" -and ($rawPath -eq "" -or $rawPath -eq "index.html")) {
@@ -3870,6 +4995,55 @@ while ($listener.IsListening) {
             # the background check finishing.
             Update-VersionCheckJobStatus
             Send-JsonResponse -Response $res -Object $global:LatestVersionInfo -AllowCrossOrigin
+        }
+        elseif ($global:AuthEnabled -and $req.HttpMethod -eq "GET" -and $rawPath -eq "login") {
+            $buffer = [System.Text.Encoding]::UTF8.GetBytes($LoginHtml)
+            $res.ContentType = "text/html; charset=utf-8"
+            $res.ContentLength64 = $buffer.Length
+            $res.OutputStream.Write($buffer, 0, $buffer.Length)
+            $res.Close()
+        }
+        elseif ($global:AuthEnabled -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/login") {
+            Invoke-UiLogin -Request $req -Response $res
+        }
+        elseif ($global:AuthEnabled -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/logout") {
+            Invoke-UiLogout -Request $req -Response $res
+        }
+        elseif ($global:ClientMode -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/package/send") {
+            Invoke-PackageSend -Request $req -Response $res
+        }
+        elseif ($global:InboxEnabled -and $req.HttpMethod -eq "GET" -and $rawPath -eq "api/inbox") {
+            try {
+                Send-JsonResponse -Response $res -Object @{ items = @(Get-InboxItems) }
+            } catch {
+                Send-JsonResponse -Response $res -Object @{ error = (Get-FullExceptionText $_) } -StatusCode 500
+            }
+        }
+        elseif ($global:InboxEnabled -and $req.HttpMethod -eq "GET" -and $rawPath -eq "api/inbox/package") {
+            $inCustomer = "$($req.QueryString['customer'])"; $inId = "$($req.QueryString['id'])"
+            $inPath = if ($inCustomer -match $global:CustomerAliasPattern -and $inId -match $global:InboxIdPattern) { Join-Path (Join-Path $global:InboxDir $inCustomer) "$inId.json" } else { $null }
+            if ($inPath -and (Test-Path -LiteralPath $inPath)) {
+                Send-RawJson -Response $res -Text ([System.IO.File]::ReadAllText($inPath, [System.Text.Encoding]::UTF8))
+            } else {
+                Send-JsonResponse -Response $res -Object @{ error = "No such package in the inbox." } -StatusCode 404
+            }
+        }
+        elseif ($global:InboxEnabled -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/inbox/import") {
+            # A package file brought over offline (USB, e-mail): filed under the alias typed in the UI.
+            $inCustomer = "$($req.QueryString['customer'])"
+            if ($inCustomer -notmatch $global:CustomerAliasPattern) {
+                Send-JsonResponse -Response $res -Object @{ error = "Customer alias must be 1-64 letters, digits, '.', '_' or '-', starting with a letter or digit." } -StatusCode 400
+            } else {
+                $read = Read-LimitedBody $req
+                $check = if ($read.TooLarge) { @{ Error = "Package larger than $([math]::Round($global:UploadMaxBytes / 1MB, 1)) MB (MTAT_UPLOAD_MAX_MB)." } } else { Test-TransferPackage $read.Text }
+                if ($check.Error) {
+                    Send-JsonResponse -Response $res -Object @{ error = $check.Error } -StatusCode 400
+                } else {
+                    $meta = Save-InboxPackage -Customer $inCustomer -Text $read.Text -Summary $check -Via "file"
+                    Write-DebugLog "[transfer] Package file stored as $($meta.id) for customer '$inCustomer': $($check.hosts) host(s), $($check.vms) VM(s)."
+                    Send-JsonResponse -Response $res -Object @{ id = $meta.id; customer = $meta.customer; receivedAt = $meta.receivedAt } -StatusCode 201
+                }
+            }
         }
         elseif ($req.HttpMethod -eq "POST" -and $rawPath -eq "api/shutdown") {
             # User clicked the explicit Exit Engine button
@@ -4004,9 +5178,13 @@ while ($listener.IsListening) {
             }
         }
         elseif ($req.HttpMethod -eq "POST" -and $rawPath -eq "api/analyze") {
+            $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+            try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            # The handler is a script block so that MTAT_ASYNC_ANALYZE (#6) can run the very same code
+            # on a background worker; without it, it runs right here as it always did.
+            $analyzeHandler = {
+            param($body, $res)
             try {
-                $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
-                try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
                 $payload = $body | ConvertFrom-Json
 
                 $clusterComposite = $payload.cluster
@@ -4407,7 +5585,7 @@ while ($listener.IsListening) {
                     Write-DebugLog "[analyze] Completed cleanly: $($hostResults.Count) host(s), $($vmResults.Count) VM(s) returned."
                 }
 
-                Send-JsonResponse -Response $res -Object @{
+                $analysisResult = @{
                     # 2 decimals, like the per-host values: whole-GB rounding turned e.g. 0.1 GB active on a
                     # small cluster into 0 and the cluster-level percentages into 0.0%.
                     dram = $totalDramGB_Sum; consumed = [math]::Round($totalConsumedMemGB_Sum, 2); active = [math]::Round($totalActiveGB, 2)
@@ -4417,8 +5595,24 @@ while ($listener.IsListening) {
                     vcenterVersion = "$($viServerObj.Version)"; vcenterTieringSupport = (Get-TieringSupportLevel $viServerObj.Version)
                     failedHosts = @($failedHostNames); failedVms = @($failedVmNames)
                 }
+                if ($global:SaveResults) { Save-AnalysisResult -Server $targetServer -Cluster $clusterName -Range $rangeSelection -Result $analysisResult }
+                Send-JsonResponse -Response $res -Object $analysisResult
             } catch {
                 Send-JsonResponse -Response $res -Object @{ error = (Add-KnownIssueHints (Get-FullExceptionText $_)) }
+            }
+            }
+            $asyncServer = $null; $asyncSecret = $null
+            if ($global:AsyncAnalyze) {
+                # Only a request naming a live engine session goes to a worker: anything else fails
+                # fast in the handler with its usual message, so it can just as well run here.
+                $asyncServer = try { "$(($body | ConvertFrom-Json).cluster)".Split('|')[0] } catch { $null }
+                $asyncView = $global:DefaultVIServers | Where-Object { $asyncServer -and $_.Name -eq $asyncServer -and $_.IsConnected } | Select-Object -First 1
+                $asyncSecret = Get-VIServerSecret $asyncView
+            }
+            if ($asyncSecret) {
+                Start-BackgroundAnalysis -Handler $analyzeHandler -Body $body -Response $res -Server $asyncServer -Secret $asyncSecret
+            } else {
+                & $analyzeHandler $body $res
             }
         }
         else {

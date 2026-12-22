@@ -3,6 +3,97 @@
 Sessione cloud (claude.ai/code) di coordinamento. Etichetta `sessione:cloud-coordinamento`.
 Regole in `CLAUDE.md`. Voce più recente in alto.
 
+## 2026-12-22 15:10: #6 analisi non bloccante
+- **Obiettivo**: far sì che un'analisi lunga non blocchi il motore (ping, heartbeat, altri utenti, healthcheck): punto rimasto aperto di #58.
+- **Fatto**:
+  - `MTAT_ASYNC_ANALYZE=1`: l'handler di `/api/analyze` (codice invariato, ora in uno script block) gira in un RunspacePool di `MTAT_ANALYZE_WORKERS` (default 2). Il worker entra nella sessione vCenter del motore con `Connect-VIServer -Session` e risponde da sé. Il loop principale raccoglie i worker finiti. Lock condiviso sul file di log;
+  - gemello: `Connect-VIServer -Session` (accetta solo il secret che ha emesso), `SessionSecret` sulle sessioni, `MTAT_TWIN_DELAY_MS` per rallentare le analisi;
+  - `tests/async-e2e.js`, passo CI "Background analyses"; profilo `secure` con async attivo; documentazione.
+- **Verifiche**:
+  - async-e2e (gemello lento 6 s, due analisi parallele): ping e heartbeat a circa 200 ms durante le analisi, che durano 6,8 s ciascuna (quindi parallele), risultati identici;
+  - twin-e2e dei 3 scenari OK sia con async spento sia acceso; 0 CRITICAL, 0 errori del listener;
+  - secure e2e ALL OK, analisi salvata dal worker presente anche dopo il riavvio; transfer-e2e ALL OK;
+  - analisi senza sessione con async acceso: errore immediato come prima (non passa al worker).
+  - Bug trovati e corretti durante lo sviluppo: `@()` su `List[object]` nel loop di attesa ("Argument types do not match", in ciclo); parametro `$Session` del gemello in conflitto con la variabile `$session`.
+- **Aperto**: `Connect-VIServer -Session` non è provato con PowerCLI reale e un vCenter vero (per questo l'async è opt-in); PS 5.1 non provato.
+
+## 2026-12-22 09:50: #58 servizio condiviso (accesso, HTTPS, analisi salvate)
+- **Obiettivo**: rendere il container condivisibile da un team: accesso alla UI, TLS, analisi salvate nel volume (#58, epic #57).
+- **Fatto**:
+  - motore, tutto opt-in: `MTAT_AUTH` (utenti PBKDF2 in file, cookie di sessione HttpOnly/SameSite=Strict/Secure, 401 sulle API, blocco dopo 5 errori), `MTAT_SAVE_RESULTS` (ogni `/api/analyze` salvata come pacchetto `mtat-package/1`, cliente `saved`, ricaricabile dalla tab 5), pagina `/login` e pulsante Sign Out;
+  - `docker/new-ui-user.ps1`, `docker-compose.secure.yml` con proxy Caddy (`docker/caddy/Caddyfile`, `tls internal`); il motore non è più pubblicato;
+  - `tests/auth-e2e.js`, nuovo passo CI; README EN/IT, `docker/README.md`, CLAUDE.md.
+- **Verifiche**:
+  - secure e2e sul gemello mixed-90 dietro Caddy: ALL OK, analisi presente anche dopo il riavvio, nessuna CRITICAL, password assente dai log;
+  - Playwright: redirect a /login, errore con password sbagliata, accesso, analisi salvata ricaricata (CPU 13.2%), Sign Out; nessun errore JS;
+  - senza variabili nuove: twin-e2e dei 3 scenari OK, nuove rotte 404, `mtatFeatures` tutto false; matrice guard (Host 403, Origin cross-site/altra porta 403, same-origin 200); transfer-e2e ALL OK;
+  - in locale Docker Hub ha risposto 429: Caddy provato con il binario ufficiale v2.8.4 (checksum verificato) in un'immagine locale con lo stesso tag. L'immagine `public.ecr.aws/docker/library/caddy:2.8.4-alpine` vera la scarica solo la CI.
+- **Aperto**: concorrenza (#6) non affrontata (analisi ancora sequenziali); validazione con certificato proprio e su PS 5.1 non eseguite.
+
+## 2026-12-22 09:00: richiesta di deploy del ricevitore sulla z620 (#63)
+- **Obiettivo**: server MTAT ricevitore (#61) su un nodo del laboratorio, su richiesta di Daniele.
+- **Fatto**:
+  - registrata in `CLAUDE.md` la sessione esterna raggiungibile "Cluster HPC a bassissima
+    latenza" (`sessione:hpc`) ed etichetta creata;
+  - aperta #63 (sub-issue di #57) con comandi, verifiche e regole sul token;
+  - messaggio consegnato alla sessione hpc. Daniele ha autorizzato i messaggi verso le sessioni
+    sui suoi PC.
+- **Verifiche**: nessuna, il deploy non è ancora partito.
+- **Aperto**: la z620 è occupata e hpc procederà alla prima finestra libera. Esito atteso su #63;
+  il token andrà solo a Daniele.
+
+## 2026-12-20 21:30: webclient di raccolta e server ricevitore (#61)
+- **Obiettivo**: prima versione di #61, su richiesta di Daniele prima di #58: raccogliere presso
+  il cliente (vCenter o RVTools) e trasferire al server MTAT.
+- **Fatto**:
+  - scelta di progetto: il "webclient" è MTAT stesso in modalità client (`MTAT_CLIENT=1`, desktop o
+    container). Un browser da solo non può interrogare vCenter (CORS, certificati);
+  - tab **5. Data Transfer**: pacchetto `mtat-package/1` dai dati della sessione, pseudonimi
+    SHA-256 con chiave opzionale (stabili nel tempo) o casuale, mappa dei nomi solo in locale,
+    RVTools senza vCenter (si inviano solo i valori ricavati), invio via motore locale o file offline;
+  - server: `MTAT_RECEIVER_PORT` (seconda porta che serve solo upload e ping), token per cliente
+    (solo hash, scadenza, revoca rileggendo il file), inbox su volume, caricamento nelle tab Baseline/Sizing;
+    `docker/new-upload-token.ps1`;
+  - compose `client`, `receiver`, `transfer-twin`; test `tests/transfer.test.js`,
+    `tests/transfer-e2e.js` e step CI; README EN/IT, `docker/README.md`, `CLAUDE.md`;
+  - aperta #62 (bug già presente: i cluster dell'import History non si possono simulare).
+- **Verifiche**:
+  - unit test sizing e transfer OK;
+  - `transfer-e2e` sul gemello OK (invio, rifiuti per token errato, assente, scaduto, JSON e
+    schema, Origin, route per porta, import offline), eseguito anche come script dello step CI;
+  - twin-e2e dei 3 scenari OK senza le nuove variabili (route nuove → 404, tab nascosta);
+  - guard sulla porta UI: Host estraneo e Origin cross-site → 403;
+  - Playwright client → server: pacchetto senza nomi reali, Load apre Baseline e Sizing, nessun
+    errore JS; log senza CRITICAL e senza token.
+  - NON eseguiti: build con PowerCLI reale (lo fa la CI), Windows PowerShell 5.1 / exe, upload
+    via reverse proxy TLS, vCenter reale.
+- **Aperto**:
+  - verifica sul campo con la sessione locale (desktop `MTAT_CLIENT=1` → server);
+  - decidere se pubblicare il ricevitore e con quale proxy TLS.
+
+## 2026-12-20 10:00: piano "MTAT come applicazione containerizzata" (#57–#61)
+- **Obiettivo**: tradurre in issue operative la richiesta di Daniele di trasformare MTAT in
+  un'applicazione containerizzata, più un webclient di raccolta presso i clienti.
+- **Fatto**: aperto l'epic #57 (sub-issue di #14) con quattro sub-issue:
+  #58 (A, indurire il container: auth, HTTPS, persistenza), #59 (B, ibrida API Python + Postgres +
+  frontend con PowerShell come worker, strada consigliata), #60 (C, spike di riscrittura in Python),
+  #61 (D, webclient che interroga i vCenter dei clienti o carica RVTools e trasferisce al server,
+  con anonimizzazione e token di upload; le credenziali vCenter restano sul client).
+- **Verifiche**: ricerca duplicati sulle issue esistenti (nessuno; collegate #6 #12 #16 #17 #26);
+  collegamenti sub-issue verificati via API.
+- **Aperto**: Daniele conferma l'ordine proposto (A → D minimo → B → decisione su C).
+
+## 2026-10-15 01:20: README EN/IT (#54) e merge della PR #55
+- **Fatto**:
+  - riscritto `README.md` in inglese e aggiunto `README_IT.md` (gemello digitale per test e demo,
+    quattro tab, regole del Memory Tiering, requisiti in sola lettura); in `CLAUDE.md` la regola di
+    aggiornare insieme i due file;
+  - merge di #55 (ea31206, CI verde) su richiesta di Daniele: su `main` ci sono ora la tab
+    Brownfield (#52), i README e la sessione `requisiti-mt`. #54 chiusa dal merge.
+- **Aperto**:
+  - default della memoria di sistema ESXi (#39);
+  - nome dello scenario di rightsizing (#50).
+
 ## 2026-10-15 00:40: merge della PR #52 (tab Brownfield)
 - **Fatto**: su richiesta di Daniele, merge di #52 (6299129) della sessione `requisiti-mt`. La PR
   aveva come base il branch di integrazione `claude/focused-hamilton-m4loti`, non `main`: la tab

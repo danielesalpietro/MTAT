@@ -106,13 +106,21 @@ function Set-PowerCLIConfiguration { [CmdletBinding()] param([Parameter(ValueFro
 
 function Connect-VIServer {
     [CmdletBinding()]
-    param([string]$Server, [string]$User, [string]$Password, [Parameter(ValueFromRemainingArguments)]$Rest)
+    param([string]$Server, [string]$User, [string]$Password, [Alias('Session')][string]$JoinSecret, [Parameter(ValueFromRemainingArguments)]$Rest)
     $vc = Get-TwinVCenter $Server
+    # -Session joins an existing session (MTAT_ASYNC_ANALYZE workers, #6): only the secret the twin
+    # itself handed out for this vCenter is accepted, like a real vCenter would.
+    if ($JoinSecret) {
+        if ($JoinSecret -ne "twin-session:$($vc.name)") { throw "The session is not authenticated." }
+        $joined = [pscustomobject]@{ Name = $vc.name; Version = $vc.version; User = "(joined session)"; IsConnected = $true; SessionSecret = $JoinSecret }
+        $global:DefaultVIServers = @(@($global:DefaultVIServers) | Where-Object { $_.Name -ne $vc.name }) + $joined
+        return $joined
+    }
     if ($vc.login -and $vc.login.error) { throw $vc.login.error }
     if ($vc.login -and $vc.login.allowedUsers -and ($vc.login.allowedUsers -notcontains $User)) {
         throw "Cannot complete login due to an incorrect user name or password."
     }
-    $session = [pscustomobject]@{ Name = $vc.name; Version = $vc.version; User = $User; IsConnected = $true }
+    $session = [pscustomobject]@{ Name = $vc.name; Version = $vc.version; User = $User; IsConnected = $true; SessionSecret = "twin-session:$($vc.name)" }
     $global:DefaultVIServers = @(@($global:DefaultVIServers) | Where-Object { $_.Name -ne $vc.name }) + $session
     $session
 }
@@ -141,6 +149,9 @@ function Get-Cluster {
 function Get-VMHost {
     [CmdletBinding()]
     param($Location, $Server, [Parameter(ValueFromRemainingArguments)]$Rest)
+    # MTAT_TWIN_DELAY_MS makes each analysis slow on purpose, to test that the engine keeps
+    # answering while one runs (#6).
+    if ($env:MTAT_TWIN_DELAY_MS -match '^\d+$') { Start-Sleep -Milliseconds ([int]$env:MTAT_TWIN_DELAY_MS) }
     foreach ($e in (Get-TwinHostIndex)) {
         if ($Location -and ($e.Cluster.name -ne $Location.Name -or $e.Vc.name -ne $Location.TwinVc)) { continue }
         New-TwinHostObject $e.Vc $e.Cluster $e.Host

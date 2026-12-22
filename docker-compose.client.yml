@@ -1,0 +1,9 @@
+# MTAT as a COLLECTION CLIENT at a customer site (#61): the "5. Data Transfer" tab sends what was
+# collected (live vCenter analysis or RVTools export), optionally pseudonymized, to an MTAT server.
+#   MTAT_UPLOAD_URL=https://mtat.example.com:8610 docker compose -f docker-compose.yml -f docker-compose.client.yml up -d --build
+# On a Windows desktop the same works without Docker: set MTAT_CLIENT=1 before starting MTAT.
+services:
+  mtat:
+    environment:
+      MTAT_CLIENT: "1"
+      MTAT_UPLOAD_URL: ${MTAT_UPLOAD_URL:-}

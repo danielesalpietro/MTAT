@@ -22,7 +22,9 @@ Tiering requirements and estimates what tiering would deliver and cost, for an e
 | `MTAT_v3_1.exe` | Windows executable of the original v3.1 (not rebuilt by this fork) |
 | `docker/`, `docker-compose.yml` | headless container deployment ([`docker/README.md`](docker/README.md)) |
 | `twin/`, `docker-compose.twin.yml` | **digital twin** of vCenter/ESXi ([`twin/README.md`](twin/README.md)) |
-| `tests/` | sizing unit tests and the twin end-to-end test |
+| `docker-compose.client.yml`, `docker-compose.receiver.yml`, `docker-compose.transfer-twin.yml` | **data transfer** from customer sites to an MTAT server, and its twin demo |
+| `docker-compose.secure.yml`, `docker/caddy/` | **shared service**: sign-in, HTTPS reverse proxy, saved analyses |
+| `tests/` | unit tests (sizing, data transfer) and the end-to-end tests (twin, data transfer, shared service) |
 | `docs/` | Memory Tiering requirements, how MTAT applies them, feasibility, roadmap (in Italian) |
 
 ## 🧭 What the UI does
@@ -46,6 +48,8 @@ Tiering requirements and estimates what tiering would deliver and cost, for an e
 4. **Brownfield Readiness Checklist**: one row per prerequisite with Passed / Failed / Warning /
    Skipped. Some rules are automatic, from the analysis; the others are confirmed by hand (HA/DRS,
    vSAN, NVMe hardware, VM exclusions).
+5. **Data Transfer** (optional, see below): send collected data from a customer site to an MTAT
+   server, or browse the packages a server received.
 
 The rules, their sources and their IDs are in
 [`docs/vsphere-memory-tiering-requisiti.md`](docs/vsphere-memory-tiering-requisiti.md) and
@@ -91,6 +95,65 @@ MTAT_TWIN=mixed-90 docker compose -p mtat-twin -f docker-compose.yml -f docker-c
 The twin runs as a separate compose project on port 8601, next to a real MTAT container. The
 engine log starts with `[TWIN] *** MTAT DIGITAL TWIN active`, so its data cannot be taken for a
 real vCenter. Adding scenarios: [`twin/README.md`](twin/README.md).
+
+## 📤 Data transfer: collection client and MTAT server
+
+An MTAT server usually cannot reach a customer's vCenter. So MTAT itself runs at the customer site
+as a **collection client** and sends what it collected to the **server**:
+
+- **Client** (`MTAT_CLIENT=1`, desktop or container): the **5. Data Transfer** tab packages the live
+  analyses and imports of the session. You can also add an **RVTools export** there with no vCenter
+  access at all: only the parsed figures are sent, never the raw files.
+  - **Pseudonymized names** (on by default): vCenter, cluster, host and VM names become pseudonyms
+    before the package leaves the engine. The name map can be saved locally and is never sent. A
+    pseudonym key keeps the same pseudonyms across collections.
+  - **Send to Server** with an upload token, or **Save Package File** to carry it over offline.
+  - vCenter credentials never enter a package.
+- **Server** (`MTAT_RECEIVER_PORT`): a second port accepts uploads only (`/api/upload`), with a
+  per-customer token that can expire and be revoked. The UI port stays private. The tab lists
+  the received packages and opens them in the Baseline and Sizing tabs.
+
+```bash
+# server
+docker compose -f docker-compose.yml -f docker-compose.receiver.yml up -d --build
+docker compose exec mtat pwsh -NoProfile -File /opt/mtat/new-upload-token.ps1 -Customer customer-01 -Days 30
+# client at the customer site
+MTAT_UPLOAD_URL=https://mtat.example.com:8610 docker compose -f docker-compose.yml -f docker-compose.client.yml up -d --build
+```
+
+Plain http is refused except to localhost: publish the receiver behind a TLS reverse proxy.
+Details in [`docker/README.md`](docker/README.md). Try it on the twin, client on port 8601 and
+server on port 8602:
+
+```bash
+MTAT_TWIN=mixed-90 docker compose -p mtat-twin -f docker-compose.yml -f docker-compose.twin.yml -f docker-compose.transfer-twin.yml up -d --build
+docker compose -p mtat-twin -f docker-compose.yml -f docker-compose.twin.yml -f docker-compose.transfer-twin.yml \
+  exec mtat-server pwsh -NoProfile -File /opt/mtat/new-upload-token.ps1 -Customer demo
+```
+
+## 🔒 Shared service: sign-in, HTTPS, saved analyses
+
+By default MTAT has no sign-in, so the compose file publishes it on localhost only.
+`docker-compose.secure.yml` makes it a service a team can share:
+
+- **Sign-in** (`MTAT_AUTH=1`): the UI and its API need a user from a local file. Only a salted
+  PBKDF2 hash is stored. API calls without a session get 401. Five wrong passwords lock that address
+  out for a minute.
+- **HTTPS**: a Caddy reverse proxy is the only thing published, on port 8443. Its certificate comes
+  from its own local CA, or you can mount your own.
+- **Saved analyses** (`MTAT_SAVE_RESULTS=1`): every completed analysis is kept in the data volume.
+  It survives the browser and restarts. Reopen it from the **5. Data Transfer** tab.
+- **Background analyses** (`MTAT_ASYNC_ANALYZE=1`): analyses run on worker threads, so one user's
+  long analysis no longer freezes the engine for the others or for the healthcheck.
+
+```bash
+MTAT_PUBLIC_HOST=mtat.example.com docker compose -f docker-compose.yml -f docker-compose.secure.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.secure.yml exec mtat pwsh -NoProfile -File /opt/mtat/new-ui-user.ps1 -User alice
+# browse to https://mtat.example.com:8443
+```
+
+The saved analyses hold real vCenter, host and VM names: treat the volume like the vCenter
+inventory. Details in [`docker/README.md`](docker/README.md).
 
 ## ✅ Requirements (live mode)
 
@@ -144,13 +207,15 @@ See [Docker (beta)](#-docker-beta) above.
 
 ```bash
 node tests/sizing.test.js                                                # unit tests of the sizing and rule helpers
+node tests/transfer.test.js                                              # unit tests of the transfer package (pseudonyms)
 node tests/twin-e2e.js twin/scenarios/mixed-90.json http://127.0.0.1:8601  # end-to-end on a running twin
 ```
 
 The CI (`.github/workflows/docker-image.yml`) does three things:
 - builds the real image and runs a smoke test;
 - runs the unit tests;
-- runs every twin scenario end to end.
+- runs every twin scenario end to end, plus the data transfer from a twin client to a server, and
+  the shared service (sign-in, HTTPS proxy, saved analyses) and the background analyses on the twin.
 
 Project rules (issues, sessions, logbook, commit conventions, CRLF line endings of the script) are in
 [`CLAUDE.md`](CLAUDE.md).

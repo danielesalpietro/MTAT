@@ -45,6 +45,8 @@ ENV MTAT_DATA_DIR=/var/lib/mtat
 
 COPY --chown=mtat:mtat MTAT_v3_1.ps1 /opt/mtat/MTAT.ps1
 COPY --chown=mtat:mtat docker/healthcheck.ps1 /opt/mtat/healthcheck.ps1
+COPY --chown=mtat:mtat docker/new-upload-token.ps1 /opt/mtat/new-upload-token.ps1
+COPY --chown=mtat:mtat docker/new-ui-user.ps1 /opt/mtat/new-ui-user.ps1
 
 USER mtat
 WORKDIR /opt/mtat
