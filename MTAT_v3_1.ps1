@@ -713,6 +713,223 @@ function Invoke-PackageSend($Request, $Response) {
     }
 }
 
+# ==========================================
+# --- UI SIGN-IN AND SAVED ANALYSES (#58) ---
+# ==========================================
+# Opt-in like the switches above (all unset = original behavior):
+#   MTAT_AUTH=1            the UI and its API require signing in (GET /api/ping stays open for the
+#                          container healthcheck). Users live in MTAT_AUTH_USERS_FILE (default
+#                          <MTAT_DATA_DIR>/ui-users.txt), one "<user> pbkdf2-sha256$<iter>$<salt>$<hash>"
+#                          per line, managed with docker/new-ui-user.ps1. The file is re-read when it
+#                          changes: removing a user also ends that user's open sessions.
+#   MTAT_SESSION_HOURS     sign-in lifetime (default 8). Sessions live in memory only, so a restart
+#                          signs everybody out.
+#   MTAT_COOKIE_SECURE=1   mark the session cookie Secure (set when the UI is served over HTTPS
+#                          through the reverse proxy of docker-compose.secure.yml).
+#   MTAT_TRUST_PROXY=1     take the client address from X-Forwarded-For (only behind that proxy):
+#                          otherwise every client looks like the proxy to the sign-in lockout.
+#   MTAT_SAVE_RESULTS=1    every completed analysis is also saved in the data volume as a package
+#                          (customer "saved" in the inbox), so it survives the browser and restarts
+#                          and can be reopened from the Data Transfer tab. These files hold real
+#                          vCenter/host/VM names: the volume is as sensitive as the vCenter inventory.
+$global:AuthEnabled = ($env:MTAT_AUTH -in @('1', 'true', 'yes'))
+$global:CookieSecure = ($env:MTAT_COOKIE_SECURE -in @('1', 'true', 'yes'))
+$global:TrustProxy = ($env:MTAT_TRUST_PROXY -in @('1', 'true', 'yes'))
+$global:SaveResults = ($env:MTAT_SAVE_RESULTS -in @('1', 'true', 'yes'))
+$global:InboxEnabled = ($global:ReceiverPort -gt 0 -or $global:SaveResults)
+$global:UiUsersFile = if ($env:MTAT_AUTH_USERS_FILE) { $env:MTAT_AUTH_USERS_FILE } else { Join-Path $TempDir "ui-users.txt" }
+$global:SessionHours = 8
+if ($env:MTAT_SESSION_HOURS) { $global:SessionHours = [double]$env:MTAT_SESSION_HOURS }
+$global:UserNamePattern = '^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$'
+# Session tokens are case-sensitive: an ordinal dictionary, not a PowerShell hashtable.
+$global:UiSessions = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
+$global:LoginFailures = @{}
+$global:UiUsersCache = @{ Stamp = $null; Users = @{} }
+
+function Get-Pbkdf2Bytes([string]$Password, [byte[]]$Salt, [int]$Iterations) {
+    $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes(([System.Text.Encoding]::UTF8.GetBytes($Password)), $Salt, $Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    try { return $kdf.GetBytes(32) } finally { $kdf.Dispose() }
+}
+
+function Test-PasswordHash([string]$Password, [string]$Stored) {
+    $parts = $Stored.Split('$')
+    if ($parts.Count -ne 4 -or $parts[0] -ne 'pbkdf2-sha256') { return $false }
+    try {
+        $iterations = [int]$parts[1]; $salt = [Convert]::FromBase64String($parts[2]); $expected = [Convert]::FromBase64String($parts[3])
+    } catch { return $false }
+    $actual = Get-Pbkdf2Bytes $Password $salt $iterations
+    if ($actual.Length -ne $expected.Length) { return $false }
+    $diff = 0
+    for ($i = 0; $i -lt $actual.Length; $i++) { $diff = $diff -bor ($actual[$i] -bxor $expected[$i]) }
+    return ($diff -eq 0)
+}
+
+# Users file, re-read only when it changes (size + timestamp).
+function Get-UiUsers {
+    if (-not (Test-Path -LiteralPath $global:UiUsersFile)) { $global:UiUsersCache = @{ Stamp = $null; Users = @{} }; return $global:UiUsersCache.Users }
+    $item = Get-Item -LiteralPath $global:UiUsersFile
+    $stamp = "$($item.LastWriteTimeUtc.Ticks)/$($item.Length)"
+    if ($global:UiUsersCache.Stamp -ne $stamp) {
+        $users = @{}
+        foreach ($line in (Get-Content -LiteralPath $global:UiUsersFile -ErrorAction SilentlyContinue)) {
+            $trimmed = "$line".Trim()
+            if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+            $fields = $trimmed -split '\s+'
+            if ($fields.Count -ge 2 -and $fields[0] -match $global:UserNamePattern) { $users[$fields[0]] = $fields[1] }
+        }
+        $global:UiUsersCache = @{ Stamp = $stamp; Users = $users }
+    }
+    return $global:UiUsersCache.Users
+}
+
+function Get-CookieValue($Request, [string]$Name) {
+    foreach ($pair in ("$($Request.Headers['Cookie'])" -split ';')) {
+        $kv = $pair.Trim() -split '=', 2
+        if ($kv.Count -eq 2 -and $kv[0] -eq $Name) { return $kv[1] }
+    }
+    return $null
+}
+
+function Get-ClientAddress($Request) {
+    if ($global:TrustProxy -and $Request.Headers['X-Forwarded-For']) { return ("$($Request.Headers['X-Forwarded-For'])" -split ',')[0].Trim() }
+    return "$($Request.RemoteEndPoint.Address)"
+}
+
+function Get-UiSessionUser($Request) {
+    $token = Get-CookieValue $Request 'mtat_session'
+    if (-not $token -or -not $global:UiSessions.ContainsKey($token)) { return $null }
+    $session = $global:UiSessions[$token]
+    if ($session.Expires -lt (Get-Date) -or -not (Get-UiUsers).ContainsKey($session.User)) {
+        [void]$global:UiSessions.Remove($token)
+        return $null
+    }
+    return $session.User
+}
+
+function Get-SessionCookie([string]$Value, [int]$MaxAgeSeconds) {
+    $cookie = "mtat_session=$Value; Path=/; HttpOnly; SameSite=Strict; Max-Age=$MaxAgeSeconds"
+    if ($global:CookieSecure) { $cookie += "; Secure" }
+    return $cookie
+}
+
+# POST /api/login {user, password}. Five failures from one address lock it out for 60 seconds.
+function Invoke-UiLogin($Request, $Response) {
+    $client = Get-ClientAddress $Request
+    $now = Get-Date
+    $fail = $global:LoginFailures[$client]
+    if ($fail -and $fail.Until -and $fail.Until -gt $now) {
+        Send-JsonResponse -Response $Response -Object @{ error = "Too many failed sign-ins: try again in $([math]::Ceiling(($fail.Until - $now).TotalSeconds)) s." } -StatusCode 429
+        return
+    }
+    $read = Read-LimitedBody $Request 16384
+    $body = $null
+    if (-not $read.TooLarge) { try { $body = $read.Text | ConvertFrom-Json } catch { } }
+    $user = "$($body.user)".Trim(); $password = "$($body.password)"
+    $users = Get-UiUsers
+    $ok = $false
+    if ($user -match $global:UserNamePattern -and $password -and $users.ContainsKey($user)) {
+        $ok = Test-PasswordHash $password $users[$user]
+    } else {
+        # Same work for an unknown user, so response time does not reveal which names exist.
+        [void](Get-Pbkdf2Bytes "x" ([byte[]](1..16)) 210000)
+    }
+    if (-not $ok) {
+        if (-not $fail -or ($fail.Until -and $fail.Until -le $now)) { $fail = @{ Count = 0; Until = $null } }
+        $fail.Count++
+        if ($fail.Count -ge 5) { $fail.Until = $now.AddSeconds(60); $fail.Count = 0 }
+        $global:LoginFailures[$client] = $fail
+        $logUser = if ($user -match $global:UserNamePattern) { $user } else { "(invalid name)" }
+        Write-DebugLog "[auth] Failed sign-in for '$logUser' from $client."
+        Send-JsonResponse -Response $Response -Object @{ error = "Wrong user name or password." } -StatusCode 401
+        return
+    }
+    $global:LoginFailures.Remove($client)
+    foreach ($k in @($global:UiSessions.Keys)) { if ($global:UiSessions[$k].Expires -lt $now) { [void]$global:UiSessions.Remove($k) } }
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $token = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    $global:UiSessions[$token] = @{ User = $user; Expires = $now.AddHours($global:SessionHours) }
+    $Response.Headers.Add("Set-Cookie", (Get-SessionCookie $token ([int]($global:SessionHours * 3600))))
+    Write-DebugLog "[auth] '$user' signed in from $client."
+    Send-JsonResponse -Response $Response -Object @{ status = "ok"; user = $user }
+}
+
+function Invoke-UiLogout($Request, $Response) {
+    $token = Get-CookieValue $Request 'mtat_session'
+    if ($token -and $global:UiSessions.ContainsKey($token)) {
+        Write-DebugLog "[auth] '$($global:UiSessions[$token].User)' signed out."
+        [void]$global:UiSessions.Remove($token)
+    }
+    $Response.Headers.Add("Set-Cookie", (Get-SessionCookie "" 0))
+    Send-JsonResponse -Response $Response -Object @{ status = "signed-out" }
+}
+
+# One completed analysis (one cluster, one range) stored as a package in the inbox under the
+# "saved" alias: the same format, listing and loading as the packages received from clients.
+function Save-AnalysisResult([string]$Server, [string]$Cluster, [string]$Range, $Result) {
+    try {
+        $pkg = [ordered]@{
+            schema = $global:PackageSchema; packageId = ([guid]::NewGuid().ToString('N'))
+            createdAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            tool = @{ name = "MTAT"; version = "3.1" }; label = "Saved analysis: $Range"
+            anonymized = $false; pseudonymStable = $false
+            summary = @{ clusters = 1; ranges = 1; hosts = @($Result.hosts).Count; vms = @($Result.vms).Count }
+            clusters = @([ordered]@{ server = $Server; cluster = $Cluster; sourceType = "vcenter"; lastRange = $Range; ranges = @{ $Range = $Result } })
+        }
+        $text = ConvertTo-Json -InputObject $pkg -Depth 12 -Compress
+        $check = Test-TransferPackage $text
+        if ($check.Error) { Write-DebugLog "[save] Analysis of '$Cluster' / '$Range' not saved: $($check.Error)"; return }
+        $meta = Save-InboxPackage -Customer "saved" -Text $text -Summary $check -Via "analysis"
+        Write-DebugLog "[save] Analysis of '$Cluster' / '$Range' saved as $($meta.id)."
+    } catch {
+        # Saving is a convenience: a full disk must not cost the user the analysis result itself.
+        Write-DebugLog "[save] Analysis of '$Cluster' / '$Range' could not be saved: $(Get-FullExceptionText $_)"
+    }
+}
+
+$LoginHtml = @'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTAT - Sign in</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; background: #f4f6f8; color: #1f2933; margin: 0; }
+  .card { max-width: 360px; margin: 12vh auto; background: #fff; border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.08); padding: 32px; }
+  h1 { font-size: 20px; margin: 0 0 4px; } p { color: #52606d; font-size: 13px; margin: 0 0 24px; }
+  label { display: block; font-size: 12px; font-weight: bold; margin: 14px 0 6px; text-transform: uppercase; color: #52606d; }
+  input { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd2d9; border-radius: 4px; font-size: 14px; }
+  button { margin-top: 22px; width: 100%; padding: 11px; border: 0; border-radius: 4px; background: #0b6bcb; color: #fff; font-weight: bold; font-size: 14px; cursor: pointer; }
+  #err { color: #c0392b; font-size: 13px; font-weight: bold; margin-top: 14px; min-height: 18px; }
+  @media (prefers-color-scheme: dark) { body { background: #16191d; color: #e4e7eb; } .card { background: #1f2329; } input { background: #16191d; color: #e4e7eb; border-color: #3a4048; } p, label { color: #9aa5b1; } }
+</style>
+</head>
+<body>
+<form class="card" id="f">
+  <h1>Memory Tiering Assessment Tool</h1>
+  <p>Sign in to continue.</p>
+  <label for="u">User name</label><input id="u" autocomplete="username" required autofocus>
+  <label for="p">Password</label><input id="p" type="password" autocomplete="current-password" required>
+  <button type="submit" id="b">Sign in</button>
+  <div id="err" role="alert" aria-live="polite"></div>
+</form>
+<script>
+  document.getElementById('f').addEventListener('submit', function(e) {
+    e.preventDefault();
+    var b = document.getElementById('b'), err = document.getElementById('err');
+    b.disabled = true; err.textContent = '';
+    fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: document.getElementById('u').value, password: document.getElementById('p').value }) })
+    .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, d: d }; }); })
+    .then(function(x) { if (x.ok) { location.href = '/'; } else { err.textContent = x.d.error || 'Sign-in failed.'; b.disabled = false; } })
+    .catch(function() { err.textContent = 'The engine did not answer.'; b.disabled = false; });
+  });
+</script>
+</body>
+</html>
+'@
+
 $url = "http://127.0.0.1:$targetPort/"
 $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add("http://$($bindHost):$targetPort/")
@@ -727,6 +944,14 @@ if ($global:ReceiverPort -gt 0) {
 try {
     $listener.Start()
     Write-DebugLog "[+] HTTP daemon bound to network port $targetPort successfully."
+    if ($global:AuthEnabled) {
+        $uiUserCount = (Get-UiUsers).Count
+        if ($uiUserCount -eq 0) {
+            Write-DebugLog "[!] WARNING: MTAT_AUTH=1 but $($global:UiUsersFile) has no users -- nobody can sign in. Create one with new-ui-user.ps1."
+        } else {
+            Write-DebugLog "[+] UI sign-in required (MTAT_AUTH=1): $uiUserCount user(s) in $($global:UiUsersFile)."
+        }
+    }
 } catch {
     Write-DebugLog "[-] CRITICAL: Port $targetPort bind failed. $(Get-FullExceptionText $_)"
     exit 1
@@ -738,6 +963,7 @@ if ($global:Headless) {
     Write-Terminal "[*] Headless mode: listening on port $targetPort (bind host '$bindHost'). Browse to the published port, e.g. http://localhost:$targetPort/" "Green"
     if ($global:ReceiverPort -gt 0) { Write-Terminal "[*] Receiver mode: package uploads accepted on port $($global:ReceiverPort) (tokens: $($global:UploadTokensFile))." "Green" }
     if ($global:ClientMode) { Write-Terminal "[*] Client mode: the Data Transfer tab can send collected data to an MTAT server." "Green" }
+    if ($global:SaveResults) { Write-Terminal "[*] Saved analyses: every completed analysis is kept in $($global:InboxDir)." "Green" }
     Write-Terminal "===========================================================" "Cyan"
 } else {
     Write-Terminal "[*] Launching MTAT interface in your default web browser..." "Green"
@@ -1118,6 +1344,7 @@ $htmlContent = @'
         </div>
         <button class="btn btn-sm theme-toggle-btn" id="themeToggleBtn" onclick="toggleTheme()" style="margin-bottom: 6px; margin-left: 15px; height: 28px; width: auto; padding: 0 15px;" title="Toggle light/dark appearance">&#9789; <span id="themeToggleLabel">Dark Mode</span></button>
         <button class="btn btn-sm" onclick="downloadDebugLog()" style="margin-bottom: 6px; margin-left: 15px; height: 28px; width: auto; padding: 0 15px; background-color:#5a6268;" title="Download this session's debug log -- useful if data looks incomplete or wrong">Download Debug Log</button>
+        <button class="btn btn-sm" id="signOutBtn" onclick="signOutUi()" style="display:none; margin-bottom: 6px; margin-left: 15px; height: 28px; width: auto; padding: 0 15px; background-color:#5a6268;">Sign Out</button>
         <button class="btn btn-sm btn-danger" onclick="shutdownServer()" style="margin-bottom: 6px; margin-left: 15px; height: 28px; width: auto; padding: 0 15px;">Exit Engine</button>
     </div>
     
@@ -1377,10 +1604,10 @@ $htmlContent = @'
         </div>
         <div class="section-block" id="transferInboxPanel" style="display:none;">
             <div class="action-container">
-                <div class="grid-title">Received Packages (Server Inbox)</div>
+                <div class="grid-title">Received Packages and Saved Analyses</div>
                 <button class="btn btn-sm" onclick="refreshInbox()">Refresh</button>
             </div>
-            <div class="info-panel-box" style="margin-bottom:15px;">&#9432; Packages uploaded by MTAT collection clients on receiver port <span id="inboxPortNote"></span>, or stored from a package file below. Load opens one in the Baseline and Sizing &amp; Savings tabs.</div>
+            <div class="info-panel-box" style="margin-bottom:15px;">&#9432; <span id="inboxSourcesNote">Packages stored from a package file below</span>. Load opens one in the Baseline and Sizing &amp; Savings tabs.</div>
             <div class="table-scroll-box">
                 <table class="comp-table"><thead><tr><th>Customer</th><th>Received</th><th>Collected</th><th>Label</th><th>Clusters / Ranges</th><th>Hosts</th><th>VMs</th><th>Pseudonymized</th><th></th></tr></thead><tbody id="inboxBody"></tbody></table>
             </div>
@@ -1635,6 +1862,8 @@ $htmlContent = @'
     setInterval(function() {
         fetch('/api/heartbeat', { method: 'POST' })
         .then(function(response) {
+            // Signed out or session expired (MTAT_AUTH, #58): back to the sign-in page, not "engine lost".
+            if (response.status === 401 && typeof mtatFeatures === 'object' && mtatFeatures.auth) { location.href = '/login'; return; }
             if (response.ok) { missedBeats = 0; } 
             else { missedBeats++; }
             evaluateEngineHealth();
@@ -4267,17 +4496,27 @@ $htmlContent = @'
     var lastTransferBuild = null;
 
     function initDataTransferTab() {
-        if (!mtatFeatures || (!mtatFeatures.client && !mtatFeatures.receiver)) return;
+        if (mtatFeatures && mtatFeatures.auth) document.getElementById('signOutBtn').style.display = 'inline-block';
+        if (!mtatFeatures || (!mtatFeatures.client && !mtatFeatures.receiver && !mtatFeatures.saveResults)) return;
         document.getElementById('btn-tab-transfer').style.display = 'block';
         if (mtatFeatures.client) {
             document.getElementById('transferClientPanel').style.display = 'block';
             if (mtatFeatures.uploadUrl) document.getElementById('transferUrl').value = mtatFeatures.uploadUrl;
         }
-        if (mtatFeatures.receiver) {
+        if (mtatFeatures.receiver || mtatFeatures.saveResults) {
+            var sources = [];
+            if (mtatFeatures.receiver) sources.push("packages uploaded by MTAT collection clients on receiver port " + mtatFeatures.receiverPort);
+            if (mtatFeatures.saveResults) sources.push("every analysis run here (customer \"saved\")");
+            sources.push("package files stored below");
+            var note = sources.join(", ");
+            document.getElementById('inboxSourcesNote').innerText = note.charAt(0).toUpperCase() + note.slice(1);
             document.getElementById('transferInboxPanel').style.display = 'block';
-            document.getElementById('inboxPortNote').innerText = String(mtatFeatures.receiverPort || '');
             refreshInbox();
         }
+    }
+
+    function signOutUi() {
+        fetch('/api/logout', { method: 'POST' }).then(function() { location.href = '/login'; }, function() { location.href = '/login'; });
     }
 
     function transferStatus(msg, kind) {
@@ -4474,6 +4713,7 @@ $htmlContent = @'
 # the <script> block it is injected into.
 $featuresJson = (ConvertTo-Json -Compress -InputObject @{
     client = $global:ClientMode; receiver = ($global:ReceiverPort -gt 0); receiverPort = $global:ReceiverPort
+    auth = $global:AuthEnabled; saveResults = $global:SaveResults
     uploadUrl = "$env:MTAT_UPLOAD_URL"
 }).Replace('<', '\u003c')
 $finalHtml = $htmlContent.Replace("##LOGO_HTML_PLACEHOLDER##", $LogoHtmlInjection).Replace("##MTAT_FEATURES_JSON##", $featuresJson)
@@ -4585,6 +4825,21 @@ while ($listener.IsListening) {
             else { $res.StatusCode = 404; $res.ContentLength64 = 0; $res.Close() }
             continue
         }
+
+        # Sign-in gate (#58): with MTAT_AUTH=1 only the healthcheck ping and the sign-in page/API
+        # are reachable without a session. API calls get 401 (the UI then goes to /login), pages
+        # get a redirect.
+        if ($global:AuthEnabled) {
+            $isPublicRoute = ($req.HttpMethod -eq "GET" -and $rawPath -in @("api/ping", "login")) -or ($req.HttpMethod -eq "POST" -and $rawPath -eq "api/login")
+            if (-not $isPublicRoute -and -not (Get-UiSessionUser $req)) {
+                if ($rawPath.StartsWith("api/")) {
+                    Send-JsonResponse -Response $res -Object @{ error = "Not signed in, or the session expired."; login = "/login" } -StatusCode 401
+                } else {
+                    $res.StatusCode = 302; $res.RedirectLocation = "/login"; $res.ContentLength64 = 0; $res.Close()
+                }
+                continue
+            }
+        }
         
         if ($req.HttpMethod -eq "GET" -and ($rawPath -eq "" -or $rawPath -eq "index.html")) {
             $uiConnected = $true
@@ -4625,17 +4880,30 @@ while ($listener.IsListening) {
             Update-VersionCheckJobStatus
             Send-JsonResponse -Response $res -Object $global:LatestVersionInfo -AllowCrossOrigin
         }
+        elseif ($global:AuthEnabled -and $req.HttpMethod -eq "GET" -and $rawPath -eq "login") {
+            $buffer = [System.Text.Encoding]::UTF8.GetBytes($LoginHtml)
+            $res.ContentType = "text/html; charset=utf-8"
+            $res.ContentLength64 = $buffer.Length
+            $res.OutputStream.Write($buffer, 0, $buffer.Length)
+            $res.Close()
+        }
+        elseif ($global:AuthEnabled -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/login") {
+            Invoke-UiLogin -Request $req -Response $res
+        }
+        elseif ($global:AuthEnabled -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/logout") {
+            Invoke-UiLogout -Request $req -Response $res
+        }
         elseif ($global:ClientMode -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/package/send") {
             Invoke-PackageSend -Request $req -Response $res
         }
-        elseif ($global:ReceiverPort -gt 0 -and $req.HttpMethod -eq "GET" -and $rawPath -eq "api/inbox") {
+        elseif ($global:InboxEnabled -and $req.HttpMethod -eq "GET" -and $rawPath -eq "api/inbox") {
             try {
                 Send-JsonResponse -Response $res -Object @{ items = @(Get-InboxItems) }
             } catch {
                 Send-JsonResponse -Response $res -Object @{ error = (Get-FullExceptionText $_) } -StatusCode 500
             }
         }
-        elseif ($global:ReceiverPort -gt 0 -and $req.HttpMethod -eq "GET" -and $rawPath -eq "api/inbox/package") {
+        elseif ($global:InboxEnabled -and $req.HttpMethod -eq "GET" -and $rawPath -eq "api/inbox/package") {
             $inCustomer = "$($req.QueryString['customer'])"; $inId = "$($req.QueryString['id'])"
             $inPath = if ($inCustomer -match $global:CustomerAliasPattern -and $inId -match $global:InboxIdPattern) { Join-Path (Join-Path $global:InboxDir $inCustomer) "$inId.json" } else { $null }
             if ($inPath -and (Test-Path -LiteralPath $inPath)) {
@@ -4644,7 +4912,7 @@ while ($listener.IsListening) {
                 Send-JsonResponse -Response $res -Object @{ error = "No such package in the inbox." } -StatusCode 404
             }
         }
-        elseif ($global:ReceiverPort -gt 0 -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/inbox/import") {
+        elseif ($global:InboxEnabled -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/inbox/import") {
             # A package file brought over offline (USB, e-mail): filed under the alias typed in the UI.
             $inCustomer = "$($req.QueryString['customer'])"
             if ($inCustomer -notmatch $global:CustomerAliasPattern) {
@@ -5197,7 +5465,7 @@ while ($listener.IsListening) {
                     Write-DebugLog "[analyze] Completed cleanly: $($hostResults.Count) host(s), $($vmResults.Count) VM(s) returned."
                 }
 
-                Send-JsonResponse -Response $res -Object @{
+                $analysisResult = @{
                     # 2 decimals, like the per-host values: whole-GB rounding turned e.g. 0.1 GB active on a
                     # small cluster into 0 and the cluster-level percentages into 0.0%.
                     dram = $totalDramGB_Sum; consumed = [math]::Round($totalConsumedMemGB_Sum, 2); active = [math]::Round($totalActiveGB, 2)
@@ -5207,6 +5475,8 @@ while ($listener.IsListening) {
                     vcenterVersion = "$($viServerObj.Version)"; vcenterTieringSupport = (Get-TieringSupportLevel $viServerObj.Version)
                     failedHosts = @($failedHostNames); failedVms = @($failedVmNames)
                 }
+                if ($global:SaveResults) { Save-AnalysisResult -Server $targetServer -Cluster $clusterName -Range $rangeSelection -Result $analysisResult }
+                Send-JsonResponse -Response $res -Object $analysisResult
             } catch {
                 Send-JsonResponse -Response $res -Object @{ error = (Add-KnownIssueHints (Get-FullExceptionText $_)) }
             }

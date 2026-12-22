@@ -26,7 +26,8 @@ cluster esistente (**Brownfield**) sia su uno nuovo (**Greenfield**).
 | `docker/`, `docker-compose.yml` | deploy in container headless ([`docker/README.md`](docker/README.md)) |
 | `twin/`, `docker-compose.twin.yml` | **gemello digitale** di vCenter/ESXi ([`twin/README.md`](twin/README.md)) |
 | `docker-compose.client.yml`, `docker-compose.receiver.yml`, `docker-compose.transfer-twin.yml` | **trasferimento dati** dai clienti a un server MTAT, e relativa demo sul gemello |
-| `tests/` | unit test (sizing, trasferimento dati) e test end-to-end sul gemello |
+| `docker-compose.secure.yml`, `docker/caddy/` | **servizio condiviso**: accesso, reverse proxy HTTPS, analisi salvate |
+| `tests/` | unit test (sizing, trasferimento dati) e test end-to-end (gemello, trasferimento dati, servizio condiviso) |
 | `docs/` | requisiti del Memory Tiering, come MTAT li applica, fattibilità, roadmap |
 
 ## 🧭 Cosa fa la UI
@@ -139,6 +140,28 @@ docker compose -p mtat-twin -f docker-compose.yml -f docker-compose.twin.yml -f 
   exec mtat-server pwsh -NoProfile -File /opt/mtat/new-upload-token.ps1 -Customer demo
 ```
 
+## 🔒 Servizio condiviso: accesso, HTTPS, analisi salvate
+
+Di default MTAT non chiede di accedere, per questo il compose lo pubblica solo su localhost.
+`docker-compose.secure.yml` lo trasforma in un servizio condivisibile da un team:
+
+- **Accesso** (`MTAT_AUTH=1`): UI e API richiedono un utente preso da un file locale, che contiene
+  solo un hash PBKDF2 con salt. Le chiamate API senza sessione ricevono 401. Dopo cinque password
+  errate, quell'indirizzo resta bloccato per un minuto.
+- **HTTPS**: è pubblicato solo un reverse proxy Caddy, sulla porta 8443. Il certificato è emesso da
+  una CA locale di Caddy, oppure si monta il proprio.
+- **Analisi salvate** (`MTAT_SAVE_RESULTS=1`): ogni analisi completata viene conservata nel volume dati.
+  Sopravvive al browser e ai riavvii, e si riapre dalla tab **5. Data Transfer**.
+
+```bash
+MTAT_PUBLIC_HOST=mtat.example.com docker compose -f docker-compose.yml -f docker-compose.secure.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.secure.yml exec mtat pwsh -NoProfile -File /opt/mtat/new-ui-user.ps1 -User alice
+# poi aprire https://mtat.example.com:8443
+```
+
+Le analisi salvate contengono i nomi reali di vCenter, host e VM: il volume va protetto come
+l'inventario di vCenter. Dettagli in [`docker/README.md`](docker/README.md).
+
 ## ✅ Requisiti (modalità live)
 
 ### Software e ambiente
@@ -198,7 +221,8 @@ node tests/twin-e2e.js twin/scenarios/mixed-90.json http://127.0.0.1:8601  # tes
 La CI (`.github/workflows/docker-image.yml`):
 - costruisce l'immagine reale ed esegue uno smoke test;
 - esegue gli unit test;
-- esegue end-to-end tutti gli scenari del gemello e il trasferimento dati da un client gemello a un server.
+- esegue end-to-end tutti gli scenari del gemello, il trasferimento dati da un client gemello a un
+  server e il servizio condiviso (accesso, proxy HTTPS, analisi salvate) sul gemello.
 
 Le regole del progetto sono in [`CLAUDE.md`](CLAUDE.md): issue, sessioni, logbook, convenzioni di
 commit, fine riga CRLF dello script.

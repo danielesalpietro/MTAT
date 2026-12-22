@@ -104,3 +104,29 @@ jobs:
           fi
           if $C logs | grep -q CRITICAL; then echo "CRITICAL entries in the engine logs"; $C logs; exit 1; fi
           if $C logs | grep -qF "$TOKEN"; then echo "the upload token appears in the logs"; exit 1; fi
+          $C down -v
+
+      - name: Shared service (sign-in, HTTPS proxy, saved analyses) end to end
+        run: |
+          # docker-compose.secure.yml on the twin: engine behind Caddy with a local CA, MTAT_AUTH=1,
+          # MTAT_SAVE_RESULTS=1. A throwaway user and a random password made for this run only.
+          export MTAT_TWIN=mixed-90 MTAT_PUBLIC_HOST=localhost
+          C="docker compose -p mtat-secure -f docker-compose.yml -f docker-compose.twin.yml -f docker-compose.secure.yml"
+          $C up -d --build --force-recreate
+          curl -s -o /dev/null --retry 40 --retry-all-errors --retry-delay 2 -k https://localhost:8443/api/ping
+          export MTAT_TEST_USER=ci-user
+          export MTAT_TEST_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"
+          printf '%s\n' "$MTAT_TEST_PASSWORD" | $C exec -T mtat pwsh -NoProfile -File /opt/mtat/new-ui-user.ps1 -User "$MTAT_TEST_USER" -PasswordFromStdin
+          CA_DIR="$(mktemp -d)"
+          $C cp proxy:/data/caddy/pki/authorities/local/root.crt "$CA_DIR/root.crt"
+          export NODE_EXTRA_CA_CERTS="$CA_DIR/root.crt"
+          # The engine itself must not be published any more, only the proxy.
+          if curl -s -o /dev/null --max-time 3 http://127.0.0.1:8601/api/ping; then echo "engine still published"; exit 1; fi
+          if ! node tests/auth-e2e.js twin/scenarios/mixed-90.json https://localhost:8443 full; then $C logs; exit 1; fi
+          # A saved analysis must survive a restart of the engine.
+          $C restart mtat
+          curl -s -o /dev/null --retry 40 --retry-all-errors --retry-delay 2 --cacert "$CA_DIR/root.crt" https://localhost:8443/api/ping
+          if ! node tests/auth-e2e.js twin/scenarios/mixed-90.json https://localhost:8443 after-restart; then $C logs; exit 1; fi
+          if $C logs | grep -q CRITICAL; then echo "CRITICAL entries in the logs"; $C logs; exit 1; fi
+          if $C logs | grep -qF "$MTAT_TEST_PASSWORD"; then echo "the password appears in the logs"; exit 1; fi
+          $C down -v

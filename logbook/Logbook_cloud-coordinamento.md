@@ -3,6 +3,19 @@
 Sessione cloud (claude.ai/code) di coordinamento. Etichetta `sessione:cloud-coordinamento`.
 Regole in `CLAUDE.md`. Voce più recente in alto.
 
+## 2026-12-22 09:50: #58 servizio condiviso (accesso, HTTPS, analisi salvate)
+- **Obiettivo**: rendere il container condivisibile da un team: accesso alla UI, TLS, analisi salvate nel volume (#58, epic #57).
+- **Fatto**:
+  - motore, tutto opt-in: `MTAT_AUTH` (utenti PBKDF2 in file, cookie di sessione HttpOnly/SameSite=Strict/Secure, 401 sulle API, blocco dopo 5 errori), `MTAT_SAVE_RESULTS` (ogni `/api/analyze` salvata come pacchetto `mtat-package/1`, cliente `saved`, ricaricabile dalla tab 5), pagina `/login` e pulsante Sign Out;
+  - `docker/new-ui-user.ps1`, `docker-compose.secure.yml` con proxy Caddy (`docker/caddy/Caddyfile`, `tls internal`); il motore non è più pubblicato;
+  - `tests/auth-e2e.js`, nuovo passo CI; README EN/IT, `docker/README.md`, CLAUDE.md.
+- **Verifiche**:
+  - secure e2e sul gemello mixed-90 dietro Caddy: ALL OK, analisi presente anche dopo il riavvio, nessuna CRITICAL, password assente dai log;
+  - Playwright: redirect a /login, errore con password sbagliata, accesso, analisi salvata ricaricata (CPU 13.2%), Sign Out; nessun errore JS;
+  - senza variabili nuove: twin-e2e dei 3 scenari OK, nuove rotte 404, `mtatFeatures` tutto false; matrice guard (Host 403, Origin cross-site/altra porta 403, same-origin 200); transfer-e2e ALL OK;
+  - in locale Docker Hub ha risposto 429: Caddy provato con il binario ufficiale v2.8.4 (checksum verificato) in un'immagine locale con lo stesso tag. L'immagine `public.ecr.aws/docker/library/caddy:2.8.4-alpine` vera la scarica solo la CI.
+- **Aperto**: concorrenza (#6) non affrontata (analisi ancora sequenziali); validazione con certificato proprio e su PS 5.1 non eseguite.
+
 ## 2026-12-22 09:00: richiesta di deploy del ricevitore sulla z620 (#63)
 - **Obiettivo**: server MTAT ricevitore (#61) su un nodo del laboratorio, su richiesta di Daniele.
 - **Fatto**:

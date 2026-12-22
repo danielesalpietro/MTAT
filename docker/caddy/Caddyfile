@@ -1,0 +1,22 @@
+# TLS reverse proxy in front of MTAT (#58), used by docker-compose.secure.yml.
+# "tls internal" makes Caddy issue the certificate from its own local CA (root certificate in
+# the caddy-data volume: /data/caddy/pki/authorities/local/root.crt). To use a certificate of
+# your own, mount it and replace that line with:  tls /certs/mtat.crt /certs/mtat.key
+{
+	admin off
+	auto_https disable_redirects
+}
+
+# UI (sign-in required, MTAT_AUTH=1). Caddy passes the original Host header through, so the
+# engine's Host/Origin guard keeps working: MTAT_ALLOWED_HOSTS must hold MTAT_PUBLIC_HOST.
+https://{$MTAT_PUBLIC_HOST}:8443 {
+	tls internal
+	reverse_proxy mtat:8600
+	header Strict-Transport-Security "max-age=31536000"
+}
+
+# Receiver of collection packages (#61), when docker-compose.receiver.yml is also used.
+https://{$MTAT_PUBLIC_HOST}:8611 {
+	tls internal
+	reverse_proxy mtat:8610
+}
