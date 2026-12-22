@@ -121,6 +121,13 @@ docker compose exec mtat pwsh -NoProfile -File /opt/mtat/new-upload-token.ps1 -C
 MTAT_UPLOAD_URL=https://mtat.example.com:8610 docker compose -f docker-compose.yml -f docker-compose.client.yml up -d --build
 ```
 
+**From the portal** (receiver mode): the **5. Data Transfer** tab of the server can create a
+one-time **pairing code** for a customer. It shows the command that starts the collector at the
+customer site and a link that opens the collector with the code already filled in. The vCenter
+credentials are typed into the collector only. The portal notices when the package arrives and
+opens it. An **RVTools export** can also be uploaded straight from the portal: it is parsed in the
+browser, and only the figures are stored.
+
 Plain http is refused except to localhost: publish the receiver behind a TLS reverse proxy.
 Details in [`docker/README.md`](docker/README.md). Try it on the twin, client on port 8601 and
 server on port 8602:
@@ -215,7 +222,8 @@ The CI (`.github/workflows/docker-image.yml`) does three things:
 - builds the real image and runs a smoke test;
 - runs the unit tests;
 - runs every twin scenario end to end, plus the data transfer from a twin client to a server, and
-  the shared service (sign-in, HTTPS proxy, saved analyses) and the background analyses on the twin.
+  the portal pairing, the shared service (sign-in, HTTPS proxy, saved analyses) and the background
+  analyses on the twin.
 
 Project rules (issues, sessions, logbook, commit conventions, CRLF line endings of the script) are in
 [`CLAUDE.md`](CLAUDE.md).

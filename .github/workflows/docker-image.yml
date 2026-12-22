@@ -125,6 +125,28 @@ jobs:
           if $C logs | grep -qF "$TOKEN"; then echo "the upload token appears in the logs"; exit 1; fi
           $C down -v
 
+      # Portal pairing (#65): one-time code from the server UI -> collector sends with it -> the
+      # portal sees it arrive; code reused or expired refused; RVTools upload from the portal.
+      - name: Portal pairing end to end
+        run: |
+          C="docker compose -p mtat-twin -f docker-compose.yml -f docker-compose.twin.yml -f docker-compose.transfer-twin.yml"
+          export MTAT_TWIN=mixed-90
+          $C up -d --build --force-recreate
+          for u in 8601/api/ping 8602/api/ping 8610/api/ping; do
+            curl -sf -o /dev/null --retry 30 --retry-all-errors --retry-delay 2 "http://127.0.0.1:$u"
+          done
+          OUT="$(mktemp)"
+          if ! PAIRING_EXPIRE_OUT="$OUT" node tests/pairing-e2e.js twin/scenarios/mixed-90.json; then $C logs; exit 1; fi
+          read -r PID PCODE < "$OUT"
+          # Move the second code's expiry into the past: it must then be refused and listed as expired.
+          $C exec -T mtat-server pwsh -NoProfile -Command "\$p='/var/lib/mtat/pairing-codes.json'; \$i=@(Get-Content -Raw \$p | ConvertFrom-Json); foreach (\$x in \$i) { if (\$x.id -eq '$PID') { \$x.expiresAt='2000-01-01T00:00:00Z' } }; ConvertTo-Json -InputObject \$i -Depth 4 | Set-Content \$p"
+          if ! node tests/pairing-e2e.js twin/scenarios/mixed-90.json http://127.0.0.1:8601 http://127.0.0.1:8602 expire "$PCODE"; then $C logs; exit 1; fi
+          test "$(curl -s http://127.0.0.1:8602/api/pairing | grep -o "\"id\":\"$PID\"[^}]*" | grep -o '"state":"[a-z]*"')" = '"state":"expired"'
+          if $C logs mtat-server | grep -q 'twin-password-must-stay-local'; then echo "the vCenter password reached the server logs"; exit 1; fi
+          if $C logs | grep -qF "$PCODE"; then echo "a pairing code appears in the logs"; exit 1; fi
+          if $C logs | grep -q CRITICAL; then echo "CRITICAL entries in the logs"; $C logs; exit 1; fi
+          $C down -v
+
       - name: Shared service (sign-in, HTTPS proxy, saved analyses) end to end
         run: |
           # docker-compose.secure.yml on the twin: engine behind Caddy with a local CA, MTAT_AUTH=1,

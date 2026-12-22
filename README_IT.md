@@ -122,6 +122,13 @@ il cliente come **client di raccolta** e invia al **server** quello che ha racco
   con un token per cliente che può scadere ed essere revocato. La porta della UI resta privata. La
   tab elenca i pacchetti ricevuti e li apre nelle tab Baseline e Sizing.
 
+**Dal portale** (modalità ricevitore): nella tab **5. Data Transfer** del server si crea un **codice
+di abbinamento** monouso per un cliente. Il portale mostra il comando che avvia il collettore
+presso il cliente e un link che apre il collettore con il codice già compilato. Le credenziali
+vCenter si inseriscono solo nel collettore. Il portale si accorge quando arriva il pacchetto e lo
+apre. Dal portale si può anche caricare direttamente un **export RVTools**: viene letto nel browser
+e vengono salvati solo i valori estratti.
+
 ```bash
 # server
 docker compose -f docker-compose.yml -f docker-compose.receiver.yml up -d --build
@@ -224,8 +231,8 @@ La CI (`.github/workflows/docker-image.yml`):
 - costruisce l'immagine reale ed esegue uno smoke test;
 - esegue gli unit test;
 - esegue end-to-end tutti gli scenari del gemello, il trasferimento dati da un client gemello a un
-  server, il servizio condiviso (accesso, proxy HTTPS, analisi salvate) e le analisi in background
-  sul gemello.
+  server, l'abbinamento dal portale, il servizio condiviso (accesso, proxy HTTPS, analisi salvate) e
+  le analisi in background sul gemello.
 
 Le regole del progetto sono in [`CLAUDE.md`](CLAUDE.md): issue, sessioni, logbook, convenzioni di
 commit, fine riga CRLF dello script.
