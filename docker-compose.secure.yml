@@ -16,6 +16,9 @@ services:
       # Several users: an analysis must not freeze the engine for the others (#6).
       MTAT_ASYNC_ANALYZE: ${MTAT_ASYNC_ANALYZE:-1}
       MTAT_ANALYZE_WORKERS: ${MTAT_ANALYZE_WORKERS:-2}
+      # Portal pairing codes (#65, with docker-compose.receiver.yml): what the collector command shows.
+      MTAT_PUBLIC_RECEIVER_URL: https://${MTAT_PUBLIC_HOST}:${MTAT_RECEIVER_TLS_PORT:-8611}
+      MTAT_COLLECTOR_IMAGE: ${MTAT_COLLECTOR_IMAGE:-ghcr.io/danielesalpietro/mtat:3.1-beta}
       MTAT_ALLOWED_HOSTS: ${MTAT_PUBLIC_HOST:?set MTAT_PUBLIC_HOST to the name clients use for this server}
     # Only the proxy is published; it reaches the engine on the compose network.
     ports: !reset []

@@ -132,6 +132,29 @@ Due modalità opzionali, spente di default (senza variabili il comportamento res
   termini TLS davanti alla 8610, con `MTAT_RECEIVER_PUBLISH_ADDR=0.0.0.0` o con il proxy sulla stessa
   rete compose. La porta della UI (8600) resta su loopback.
 
+**Dal portale: codici di abbinamento e RVTools (#65)**. Disponibili solo in modalità ricevitore.
+
+| Variabile | Default | Note |
+|---|---|---|
+| `MTAT_PAIRING_HOURS` | `2` (max 24) | validità di un codice di abbinamento |
+| `MTAT_PUBLIC_RECEIVER_URL` | `http://<host del portale>:<porta ricevitore>` | URL del ricevitore nel comando mostrato; il profilo `secure` lo imposta a `https://<MTAT_PUBLIC_HOST>:8611` |
+| `MTAT_COLLECTOR_IMAGE` | `mtat:3.1-beta` | immagine nel comando mostrato (`secure`: `ghcr.io/danielesalpietro/mtat:3.1-beta`; se il pacchetto GHCR non è pubblico serve `docker login` o una build locale) |
+
+- `POST /api/pairing {customer}` (porta della UI, con l'accesso di #58 se attivo) crea un codice
+  `mtatpair-…` monouso a scadenza. Il codice è mostrato **una sola volta**; in
+  `$MTAT_DATA_DIR/pairing-codes.json` resta solo l'hash, con cliente, utente e stato.
+- Il collettore lo usa come un token di upload. Al primo pacchetto accettato il codice è consumato:
+  un secondo upload, o uno dopo la scadenza, riceve 403. Il pacchetto finisce nell'inbox del
+  cliente del codice, con `via` = `pairing`.
+- `GET /api/pairing` elenca i codici con lo stato (in attesa / ricevuto / scaduto), mai il codice
+  né l'hash. La UI lo interroga ogni 10 s finché c'è un codice in attesa, e **Open** apre il pacchetto.
+- Il link `http://localhost:8600/#pair=<codice>` porta il codice nel frammento dell'URL, che il
+  browser non invia a nessun server. Il collettore lo inserisce nel campo token e lo toglie dalla
+  barra degli indirizzi.
+- **RVTools dal portale**: vHost (e vMemory/vInfo) letti nel browser con lo stesso parser della
+  Baseline, poi salvati con `POST /api/inbox/import`. Le colonne grezze (IP, annotazioni…) non
+  lasciano il browser.
+
 **Client di raccolta** (`docker-compose.client.yml`, oppure `MTAT_CLIENT=1` sul desktop):
 
 | Variabile | Default | Note |

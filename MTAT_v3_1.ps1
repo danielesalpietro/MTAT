@@ -635,6 +635,21 @@ function Invoke-PackageUpload($Request, $Response) {
         $auth = "$($Request.Headers['Authorization'])"
         $token = if ($auth -match '^\s*Bearer\s+(\S+)\s*$') { $Matches[1] } else { "" }
         $owner = Find-UploadTokenOwner $token
+        # A portal pairing code (#65) works like a token, once and until it expires.
+        $pairing = $null
+        if ($null -eq $owner) {
+            $pairing = Find-PairingByToken $token
+            if ($null -ne $pairing) {
+                $pairingState = Get-PairingState $pairing
+                if ($pairingState -ne 'waiting') {
+                    Write-DebugLog "[!] Upload for customer '$($pairing.customer)' rejected: pairing code $($pairing.id) is $pairingState."
+                    $why = if ($pairingState -eq 'received') { "This pairing code was already used: create a new one from the portal." } else { "This pairing code has expired: create a new one from the portal." }
+                    Send-JsonResponse -Response $Response -Object @{ error = $why } -StatusCode 403
+                    return
+                }
+                $owner = @{ Customer = $pairing.customer; Expired = $false }
+            }
+        }
         if ($null -eq $owner) {
             Write-DebugLog "[!] Upload from $($Request.RemoteEndPoint.Address) rejected: missing or unknown upload token."
             Send-JsonResponse -Response $Response -Object @{ error = "Missing or unknown upload token." } -StatusCode 401
@@ -656,7 +671,11 @@ function Invoke-PackageUpload($Request, $Response) {
             Send-JsonResponse -Response $Response -Object @{ error = $check.Error } -StatusCode 400
             return
         }
-        $meta = Save-InboxPackage -Customer $owner.Customer -Text $read.Text -Summary $check -Via "upload"
+        $meta = Save-InboxPackage -Customer $owner.Customer -Text $read.Text -Summary $check -Via $(if ($pairing) { "pairing" } else { "upload" })
+        if ($pairing) {
+            Complete-Pairing -Id $pairing.id -PackageId $meta.id
+            Write-DebugLog "[pairing] Code $($pairing.id) used: package $($meta.id) received for customer '$($pairing.customer)'."
+        }
         Write-DebugLog "[transfer] Package $($meta.id) received for customer '$($owner.Customer)': $($check.clusters) cluster(s), $($check.ranges) range(s), $($check.hosts) host(s), $($check.vms) VM(s), anonymized=$($check.anonymized)."
         Send-JsonResponse -Response $Response -Object @{ id = $meta.id; customer = $meta.customer; receivedAt = $meta.receivedAt } -StatusCode 201
     } catch {
@@ -1042,6 +1061,123 @@ function Update-BackgroundAnalyses {
         }
         Write-DebugLog "[analyze] Background analysis finished after $([math]::Round(((Get-Date) - $job.Started).TotalSeconds, 1)) s."
     }
+}
+
+# ==========================================
+# --- PORTAL PAIRING CODES (#65) ---
+# ==========================================
+# Receiver mode only. From the portal a signed-in user creates a pairing code for a customer: a
+# one-time upload token that expires after a few hours (MTAT_PAIRING_HOURS, default 2, max 24).
+# The user starts the collector at the customer site with the command the portal shows and enters
+# the code there; the collector uploads to the receiver port as with any token, the code is then
+# spent, and the portal sees the package arrive. Only the SHA-256 of a code is stored, like the
+# upload tokens. The vCenter credentials stay in the collector: the portal never sees them.
+#   MTAT_PUBLIC_RECEIVER_URL  receiver URL the collector must use (default: http://<portal host>:<receiver port>)
+#   MTAT_COLLECTOR_IMAGE      image in the command shown to the user (default mtat:3.1-beta)
+$global:PairingsFile = Join-Path $TempDir "pairing-codes.json"
+$global:PairingHours = 2
+if ($env:MTAT_PAIRING_HOURS -match '^\d+(\.\d+)?$' -and [double]$env:MTAT_PAIRING_HOURS -gt 0) { $global:PairingHours = [math]::Min(24, [double]$env:MTAT_PAIRING_HOURS) }
+$global:PublicReceiverUrl = "$($env:MTAT_PUBLIC_RECEIVER_URL)".Trim().TrimEnd('/')
+$global:CollectorImage = if ($env:MTAT_COLLECTOR_IMAGE) { $env:MTAT_COLLECTOR_IMAGE } else { "mtat:3.1-beta" }
+
+# ConvertFrom-Json in PowerShell 7 turns ISO strings into DateTime on its own, so a stored timestamp
+# may come back as either: always compare as UTC DateTime, always store as the ISO string.
+function ConvertTo-UtcDate($Value) {
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $parsed = [datetime]::MinValue
+    if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) { return $parsed }
+    return [datetime]::MinValue   # unreadable: treated as long past, so a code with it is expired
+}
+
+function ConvertTo-UtcIso($Value) {
+    if ($null -eq $Value -or "$Value" -eq '') { return $null }
+    return (ConvertTo-UtcDate $Value).ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+function Get-Pairings {
+    if (-not (Test-Path -LiteralPath $global:PairingsFile)) { return @() }
+    try { return @(Get-Content -Raw -LiteralPath $global:PairingsFile | ConvertFrom-Json) | Where-Object { $_ } }
+    catch { Write-DebugLog "[!] Pairing codes file unreadable, treated as empty: $(Get-FullExceptionText $_)"; return @() }
+}
+
+function Save-Pairings($Items) {
+    # Codes older than 30 days are dropped: their packages stay in the inbox.
+    $cutoff = (Get-Date).ToUniversalTime().AddDays(-30)
+    $kept = @($Items | Where-Object { (ConvertTo-UtcDate $_.createdAt) -ge $cutoff } | ForEach-Object {
+        [ordered]@{ id = $_.id; customer = $_.customer; user = $_.user; createdAt = (ConvertTo-UtcIso $_.createdAt); expiresAt = (ConvertTo-UtcIso $_.expiresAt)
+                    hash = $_.hash; status = $_.status; packageId = $_.packageId; receivedAt = (ConvertTo-UtcIso $_.receivedAt) }
+    })
+    ConvertTo-Json -InputObject $kept -Depth 4 | Set-Content -LiteralPath $global:PairingsFile -Encoding UTF8
+}
+
+function Get-PairingState($Item) {
+    if ($Item.status -eq 'received') { return 'received' }
+    if ((ConvertTo-UtcDate $Item.expiresAt) -le (Get-Date).ToUniversalTime()) { return 'expired' }
+    return 'waiting'
+}
+
+function Find-PairingByToken([string]$Token) {
+    if ([string]::IsNullOrWhiteSpace($Token)) { return $null }
+    $hash = Get-Sha256Hex $Token
+    return (Get-Pairings | Where-Object { $_.hash -eq $hash } | Select-Object -First 1)
+}
+
+function Complete-Pairing([string]$Id, [string]$PackageId) {
+    $items = @(Get-Pairings)
+    foreach ($item in $items) {
+        if ($item.id -eq $Id) {
+            $item.status = 'received'; $item.packageId = $PackageId
+            $item.receivedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        }
+    }
+    Save-Pairings $items
+}
+
+# POST /api/pairing {customer}. The code is in this answer only.
+function New-PairingCode($Request, $Response) {
+    $read = Read-LimitedBody $Request 16384
+    $body = $null
+    if (-not $read.TooLarge) { try { $body = $read.Text | ConvertFrom-Json } catch { } }
+    $customer = "$($body.customer)".Trim()
+    if ($customer -notmatch $global:CustomerAliasPattern) {
+        Send-JsonResponse -Response $Response -Object @{ error = "Customer alias must be 1-64 letters, digits, '.', '_' or '-', starting with a letter or digit." } -StatusCode 400
+        return
+    }
+    $user = if ($global:AuthEnabled) { Get-UiSessionUser $Request } else { "local" }
+    $bytes = New-Object byte[] 24
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $code = "mtatpair-" + [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    $now = (Get-Date).ToUniversalTime()
+    $item = [pscustomobject]@{
+        id = $now.ToString('yyyyMMddTHHmmssZ') + "-" + ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        customer = $customer; user = $user
+        createdAt = $now.ToString('yyyy-MM-ddTHH:mm:ssZ'); expiresAt = $now.AddHours($global:PairingHours).ToString('yyyy-MM-ddTHH:mm:ssZ')
+        hash = (Get-Sha256Hex $code); status = 'waiting'; packageId = $null; receivedAt = $null
+    }
+    Save-Pairings (@(Get-Pairings) + $item)
+    $uploadUrl = $global:PublicReceiverUrl
+    if (-not $uploadUrl) {
+        $hostName = try { ([Uri]"http://$($Request.Headers['Host'])/").Host } catch { "localhost" }
+        $uploadUrl = "http://$($hostName):$($global:ReceiverPort)"
+    }
+    $command = "docker run -d --name mtat-collector -p 127.0.0.1:8600:8600 -e MTAT_CLIENT=1 -e MTAT_UPLOAD_URL=$uploadUrl"
+    if ($uploadUrl -like 'http://*') { $command += " -e MTAT_UPLOAD_ALLOW_HTTP=1" }
+    $command += " $($global:CollectorImage)"
+    Write-DebugLog "[pairing] Code $($item.id) created by '$user' for customer '$customer', valid until $($item.expiresAt)."
+    Send-JsonResponse -Response $Response -Object @{
+        id = $item.id; code = $code; customer = $customer; expiresAt = $item.expiresAt
+        uploadUrl = $uploadUrl; command = $command; collectorUrl = "http://localhost:8600/#pair=$code"
+    } -StatusCode 201
+}
+
+# GET /api/pairing: the codes and their state, never the codes themselves.
+function Get-PairingList($Response) {
+    $items = @(Get-Pairings | Sort-Object createdAt -Descending | ForEach-Object {
+        [ordered]@{ id = $_.id; customer = $_.customer; user = $_.user; createdAt = (ConvertTo-UtcIso $_.createdAt); expiresAt = (ConvertTo-UtcIso $_.expiresAt)
+                    state = (Get-PairingState $_); packageId = $_.packageId; receivedAt = (ConvertTo-UtcIso $_.receivedAt) }
+    })
+    Send-JsonResponse -Response $Response -Object @{ items = $items; hours = $global:PairingHours }
 }
 
 $url = "http://127.0.0.1:$targetPort/"
@@ -1717,6 +1853,28 @@ $htmlContent = @'
             </div>
             <button class="btn" style="width:auto; padding:0 20px;" onclick="addRvtoolsToTransfer()">Add to Package</button>
         </div>
+        <div class="section-block" id="transferPairingPanel" style="display:none;">
+            <div class="panel-title">Collect at a Customer Site</div>
+            <div class="info-panel-box" style="margin-bottom:15px;">&#9432; The browser cannot read vCenter itself, so the data is collected by an MTAT collector started on a PC at the customer site that reaches vCenter. Create a pairing code here, run the command shown on that PC, open the collector, connect to vCenter there and send from its Data Transfer tab. The vCenter credentials are typed into the collector only and never reach this portal. A code works once and expires.</div>
+            <div class="control-grid" style="grid-template-columns: 1fr auto; align-items:end;">
+                <div class="input-group">
+                    <label for="pairingCustomer">Customer Alias</label>
+                    <input type="text" id="pairingCustomer" value="" placeholder="e.g. customer-01">
+                </div>
+                <button class="btn" id="pairingCreateBtn" style="width:auto; padding:0 20px; height:38px;" onclick="createPairingCode()">Create Pairing Code</button>
+            </div>
+            <div id="pairingResult" style="display:none; margin-top:15px;" class="info-panel-box">
+                <div><strong>Pairing code</strong> (shown only now): <code id="pairingCode"></code></div>
+                <div style="margin-top:8px;">1. On the PC at the customer site, start the collector:</div>
+                <pre id="pairingCommand" style="white-space:pre-wrap; word-break:break-all; margin:6px 0;"></pre>
+                <div>2. Open <a id="pairingLink" href="#" target="_blank" rel="noopener noreferrer">the collector</a> on that PC: the code is filled in. Connect to vCenter, analyze, then send from tab 5.</div>
+                <div id="pairingExpiry" style="margin-top:6px; color:var(--text-secondary);"></div>
+            </div>
+            <div class="table-scroll-box" style="margin-top:15px;">
+                <table class="comp-table"><thead><tr><th>Customer</th><th>Created</th><th>By</th><th>Expires</th><th>State</th><th></th></tr></thead><tbody id="pairingBody"></tbody></table>
+            </div>
+        </div>
+
         <div class="section-block" id="transferInboxPanel" style="display:none;">
             <div class="action-container">
                 <div class="grid-title">Received Packages and Saved Analyses</div>
@@ -1736,6 +1894,27 @@ $htmlContent = @'
                     <input type="text" id="inboxFileCustomer" value="" placeholder="e.g. customer-01">
                 </div>
                 <button class="btn" style="width:auto; padding:0 20px; height:38px;" onclick="storeAndLoadPackageFile()">Store and Load</button>
+            </div>
+            <div class="panel-title" style="margin-top:20px; color:var(--text-secondary);">Upload an RVTools Export</div>
+            <div class="info-panel-box" style="margin-bottom:10px;">&#9432; Read here in the browser: only the parsed figures are stored, never the raw RVTools files.</div>
+            <div class="control-grid" style="grid-template-columns: 1fr 1fr 1fr 1fr auto; align-items:end;">
+                <div class="input-group">
+                    <label for="portalRvHost">vHost CSV</label>
+                    <input type="file" id="portalRvHost" accept=".csv">
+                </div>
+                <div class="input-group">
+                    <label for="portalRvVm">vMemory / vInfo CSV (optional)</label>
+                    <input type="file" id="portalRvVm" accept=".csv">
+                </div>
+                <div class="input-group">
+                    <label for="portalRvCustomer">Customer Alias</label>
+                    <input type="text" id="portalRvCustomer" value="" placeholder="e.g. customer-01">
+                </div>
+                <div class="input-group">
+                    <label for="portalRvCluster">Cluster Label</label>
+                    <input type="text" id="portalRvCluster" value="RVTools">
+                </div>
+                <button class="btn" style="width:auto; padding:0 20px; height:38px;" onclick="uploadRvtoolsToPortal()">Upload and Load</button>
             </div>
         </div>
     </div>
@@ -4605,6 +4784,14 @@ $htmlContent = @'
         }
         return out;
     }
+    // One RVTools export as a session-cache entry, the shape buildTransferPackage reads (#65).
+    function rvtoolsCacheEntry(parsed, clusterLabel, now) {
+        var label = String(clusterLabel || "").trim() || "RVTools";
+        var rangeName = "RVTools snapshot " + (now || new Date()).toISOString().slice(0, 10);
+        var entry = {}; var ranges = {}; ranges[rangeName] = parsed;
+        entry["RVTools|" + label] = { lastRange: rangeName, ranges: ranges };
+        return entry;
+    }
     // --- END TRANSFER PACKAGE CORE ---
 
     var mtatFeatures = ##MTAT_FEATURES_JSON##;
@@ -4617,6 +4804,18 @@ $htmlContent = @'
         if (mtatFeatures.client) {
             document.getElementById('transferClientPanel').style.display = 'block';
             if (mtatFeatures.uploadUrl) document.getElementById('transferUrl').value = mtatFeatures.uploadUrl;
+            // A pairing link from the portal (#65) carries the code in the fragment, which the
+            // browser never sends anywhere: fill it in and drop it from the address bar.
+            var pairMatch = /^#pair=([A-Za-z0-9_-]{8,128})$/.exec(location.hash || "");
+            if (pairMatch) {
+                document.getElementById('transferToken').value = pairMatch[1];
+                try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
+                showToast("Pairing code from the MTAT portal filled in: connect to vCenter, analyze, then send from tab 5.", 'info');
+            }
+        }
+        if (mtatFeatures.receiver) {
+            document.getElementById('transferPairingPanel').style.display = 'block';
+            refreshPairings();
         }
         if (mtatFeatures.receiver || mtatFeatures.saveResults) {
             var sources = [];
@@ -4628,6 +4827,75 @@ $htmlContent = @'
             document.getElementById('transferInboxPanel').style.display = 'block';
             refreshInbox();
         }
+    }
+
+    var pairingTimer = null;
+    function createPairingCode() {
+        var customer = document.getElementById('pairingCustomer').value.trim();
+        if (!customer) { showToast("Enter the customer alias the data will be filed under.", 'warn'); return; }
+        var btn = document.getElementById('pairingCreateBtn');
+        btn.disabled = true;
+        fetch('/api/pairing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ customer: customer }) })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            btn.disabled = false;
+            if (data.error) { showToast(data.error, 'error'); return; }
+            document.getElementById('pairingCode').innerText = data.code;
+            document.getElementById('pairingCommand').innerText = data.command;
+            document.getElementById('pairingLink').href = data.collectorUrl;
+            document.getElementById('pairingExpiry').innerText = "Customer \"" + data.customer + "\", valid once until " + formatTransferDate(data.expiresAt) + ". The collector sends to " + data.uploadUrl + ".";
+            document.getElementById('pairingResult').style.display = 'block';
+            refreshPairings();
+        }).catch(function(err) { btn.disabled = false; showToast("Could not create the pairing code: " + err.message, 'error'); });
+    }
+
+    // Polls while a code is waiting, so the portal notices the package as soon as it arrives.
+    function refreshPairings() {
+        fetch('/api/pairing').then(function(r) { return r.json(); }).then(function(data) {
+            var items = data.items || [];
+            if (!Array.isArray(items)) items = [items];
+            var body = document.getElementById('pairingBody');
+            var waiting = false, html = "";
+            var stateText = { waiting: "Waiting for the package", received: "Received", expired: "Expired" };
+            for (var i = 0; i < items.length; i++) {
+                var it = items[i];
+                if (it.state === 'waiting') waiting = true;
+                var open = it.state === 'received' && it.packageId
+                    ? "<button class='btn btn-sm' onclick=\"loadInboxPackage('" + escapeHtml(it.customer) + "','" + escapeHtml(it.packageId) + "')\">Open</button>" : "";
+                html += "<tr><td>" + escapeHtml(it.customer) + "</td><td>" + escapeHtml(formatTransferDate(it.createdAt)) + "</td><td>" + escapeHtml(it.user || "") + "</td><td>" + escapeHtml(formatTransferDate(it.expiresAt)) + "</td><td>" + (it.state === 'received' ? "<b>" + stateText.received + "</b> " + escapeHtml(formatTransferDate(it.receivedAt)) : escapeHtml(stateText[it.state] || it.state)) + "</td><td>" + open + "</td></tr>";
+            }
+            body.innerHTML = html || "<tr><td colspan='6' style='font-style:italic;'>No pairing codes yet.</td></tr>";
+            var hadReceived = body.getAttribute('data-received') || "";
+            var nowReceived = items.filter(function(x) { return x.state === 'received'; }).map(function(x) { return x.id; }).join(",");
+            if (hadReceived && nowReceived !== hadReceived) { showToast("A package arrived from a customer site: open it from the list.", 'info'); refreshInbox(); }
+            body.setAttribute('data-received', nowReceived || " ");
+            if (pairingTimer) { clearTimeout(pairingTimer); pairingTimer = null; }
+            if (waiting) pairingTimer = setTimeout(refreshPairings, 10000);
+        }).catch(function() { if (pairingTimer) clearTimeout(pairingTimer); pairingTimer = setTimeout(refreshPairings, 30000); });
+    }
+
+    // RVTools straight from the portal (#65): parsed here, only the figures are stored on the server.
+    function uploadRvtoolsToPortal() {
+        var hostFile = document.getElementById('portalRvHost').files[0];
+        var vmFile = document.getElementById('portalRvVm').files[0];
+        var customer = document.getElementById('portalRvCustomer').value.trim();
+        var clusterLabel = document.getElementById('portalRvCluster').value.trim() || "RVTools";
+        if (!hostFile) { showToast("Please choose an RVTools vHost CSV file.", 'warn'); return; }
+        if (!customer) { showToast("Enter the customer alias to file it under.", 'warn'); return; }
+        Promise.all([readFileAsText(hostFile), vmFile ? readFileAsText(vmFile) : Promise.resolve("")]).then(function(texts) {
+            var parsed = parseRvtoolsImport(texts[0], texts[1]);
+            if (!parsed.hosts || parsed.hosts.length === 0) throw new Error("No host rows could be parsed from the vHost file.");
+            var built = buildTransferPackage(rvtoolsCacheEntry(parsed, clusterLabel), { label: "RVTools upload: " + clusterLabel, anonymize: false });
+            var text = JSON.stringify(built.pkg);
+            return fetch('/api/inbox/import?customer=' + encodeURIComponent(customer), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text })
+                .then(function(r) { return r.json(); })
+                .then(function(data) {
+                    if (data.error) throw new Error(data.error);
+                    refreshInbox();
+                    showToast("RVTools export stored for \"" + data.customer + "\": " + parsed.hosts.length + " host(s), " + (parsed.vms || []).length + " VM(s).", 'info');
+                    showTransferPackage(built.pkg, data.customer);
+                });
+        }).catch(function(err) { showToast("RVTools upload failed: " + err.message, 'error'); });
     }
 
     function signOutUi() {
@@ -5027,6 +5295,12 @@ while ($listener.IsListening) {
             } else {
                 Send-JsonResponse -Response $res -Object @{ error = "No such package in the inbox." } -StatusCode 404
             }
+        }
+        elseif ($global:ReceiverPort -gt 0 -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/pairing") {
+            New-PairingCode -Request $req -Response $res
+        }
+        elseif ($global:ReceiverPort -gt 0 -and $req.HttpMethod -eq "GET" -and $rawPath -eq "api/pairing") {
+            Get-PairingList -Response $res
         }
         elseif ($global:InboxEnabled -and $req.HttpMethod -eq "POST" -and $rawPath -eq "api/inbox/import") {
             # A package file brought over offline (USB, e-mail): filed under the alias typed in the UI.

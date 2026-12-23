@@ -3,6 +3,21 @@
 Sessione cloud (claude.ai/code) di coordinamento. Etichetta `sessione:cloud-coordinamento`.
 Regole in `CLAUDE.md`. Voce più recente in alto.
 
+## 2026-12-23 01:00: #65 abbinamento portale ↔ collettore, RVTools dal portale
+- **Obiettivo**: lo scenario di Daniele. L'utente apre il portale dal PC in ufficio, raccoglie da vCenter (tramite il collettore locale) o carica RVTools; il server elabora.
+- **Fatto** (solo in modalità ricevitore, quindi opt-in):
+  - `POST/GET /api/pairing`: codice `mtatpair-…` monouso a scadenza (`MTAT_PAIRING_HOURS`, default 2), solo hash su disco, stato in attesa/ricevuto/scaduto;
+  - l'upload accetta il codice una volta e lega il pacchetto (`via=pairing`);
+  - UI del portale "Collect at a Customer Site": comando del collettore (`MTAT_PUBLIC_RECEIVER_URL`, `MTAT_COLLECTOR_IMAGE`), link `#pair=` che compila il codice nel collettore, aggiornamento ogni 10 s e pulsante Open;
+  - "Upload an RVTools Export" dal portale (parsing nel browser, `rvtoolsCacheEntry` nel core);
+  - fixture RVTools anonime, `tests/pairing-e2e.js`, passo CI, variabili nel profilo `secure`, documentazione.
+- **Verifiche**:
+  - pairing e2e sul gemello: ALL OK (codice mai elencato, ricezione e apertura, 403 al secondo uso e dopo la scadenza, RVTools senza colonne grezze, password vCenter assente da pacchetti, inbox, elenco e log del server, codice assente dai log);
+  - Playwright: codice e comando mostrati, collettore con codice compilato e frammento rimosso, invio, il portale vede "Received" in 8 s, Open apre la Baseline (CPU 13.2%), RVTools caricato con 2 host; nessun errore JS;
+  - non regressione: transfer-e2e ALL OK, twin-e2e dei 3 scenari OK, `/api/pairing` 404 senza ricevitore e sulla porta del ricevitore, 0 CRITICAL.
+  - Bug trovato e corretto: `ConvertFrom-Json` di PS7 converte le date ISO in DateTime e i confronti tra stringhe falliscono; ora le date si normalizzano.
+- **Aperto**: non provati PS 5.1, il comando con l'immagine GHCR reale (visibilità del pacchetto da verificare) e il profilo `secure` con il ricevitore insieme.
+
 ## 2026-12-22 15:10: #6 analisi non bloccante
 - **Obiettivo**: far sì che un'analisi lunga non blocchi il motore (ping, heartbeat, altri utenti, healthcheck): punto rimasto aperto di #58.
 - **Fatto**:

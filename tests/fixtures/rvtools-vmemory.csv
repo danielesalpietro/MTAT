@@ -1,0 +1,5 @@
+VM,Host,Powerstate,Size MiB,Active,Consumed,IP Address
+vm-sample-a,esx-sample-01,poweredOn,65536,8192,40960,RAW-ONLY-MARKER-IP
+vm-sample-b,esx-sample-01,poweredOn,32768,2048,20480,RAW-ONLY-MARKER-IP
+vm-sample-c,esx-sample-02,poweredOn,131072,30000,90000,RAW-ONLY-MARKER-IP
+vm-sample-off,esx-sample-02,poweredOff,16384,0,0,RAW-ONLY-MARKER-IP
